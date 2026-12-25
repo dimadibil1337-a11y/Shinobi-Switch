@@ -1,0 +1,24 @@
+# Never commit locally generated game material or build outputs.
+*.iso
+*.chd
+*.cvm
+*.CVM
+*.nro
+*.nsp
+*.elf
+*.o
+*.a
+*.bin
+SLUS_*
+SLES_*
+SLPS_*
+files/
+game-data/
+generated/
+aot/
+build/
+build-switch/
+mc0/
+mc1/
+saves/
+*.log

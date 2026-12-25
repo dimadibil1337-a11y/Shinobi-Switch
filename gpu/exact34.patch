@@ -1,0 +1,77 @@
+--- a/runtime/ps2_vu1_compiled.h
++++ b/runtime/ps2_vu1_compiled.h
+@@ -23,6 +23,7 @@
+ #include <limits>
+ 
+ #include "runtime/ps2_vu1_efu.h"
++#include "runtime/shinobi_exact34.h"
+ 
+ #if defined(USE_SSE2NEON)
+ #include "sse2neon.h"
+@@ -175,7 +176,18 @@
+         {
+             return (bits & 0x80000000u) != 0u ? 0x2u : 0u;
+         }
+-        return exactFlags(value, exact());
++        #if (defined(__aarch64__) && defined(USE_SSE2NEON)) || defined(SHINOBI_TEST_EXACT34)
++        // Binary64 safely covers all normalized VU operands and products.
++        // Only equality at a classification boundary requires the old
++        // precision, to distinguish a rounded threshold from a crossing.
++        const double r = exact(double{});
++        if (!shinobi_exact34::boundary(r)) {
++            const auto v = shinobi_exact34::classify(r);
++            if (v.rewrite) value = bitsFloat(v.bits);
++            return v.flags;
++        }
++#endif
++        return exactFlags(value, exact(static_cast<long double>(0)));
+     }
+ 
+     // One lane of VU1Interpreter::calculateFmacProductSticky.
+@@ -186,7 +198,13 @@
+         const uint32_t exponent = (bits >> 23) & 0xFFu;
+         if (exponent >= 2u && exponent <= 253u)
+             return (bits & 0x80000000u) != 0u ? 0x2u : 0u;
++        #if (defined(__aarch64__) && defined(USE_SSE2NEON)) || defined(SHINOBI_TEST_EXACT34)
++        // Multiplication of finite normalized binary32 operands is exact
++        // in binary64, even at either binary32 boundary.
++        return shinobi_exact34::classify(static_cast<double>(left) * static_cast<double>(right)).flags & 0xFu;
++#else
+         return exactFlags(product, static_cast<long double>(left) * static_cast<long double>(right)) & 0xFu;
++#endif
+     }
+ 
+     // DEST lanes (x = 8 ... w = 1) as vector lane bits (x = 1 ... w = 8). The mapping
+@@ -1270,10 +1288,11 @@
+                 if ((dest & lane(c)) == 0u)
+                     continue;
+                 // ACC is always normalised, so its raw value is accNorm.
+-                laneFlags[c] = fmacLane(out[c], kProductSum, a[c], [&]() -> long double
++                laneFlags[c] = fmacLane(out[c], kProductSum, a[c], [&](auto precision)
+                 {
+-                    const long double lv = l[c];
+-                    const long double rv = r[c];
++                    using R = decltype(precision);
++                    const R lv = l[c];
++                    const R rv = r[c];
+                     if constexpr (kKind == kFmacAdd)
+                         return lv + rv;
+                     else if constexpr (kKind == kFmacSub)
+@@ -1281,13 +1300,13 @@
+                     else if constexpr (kKind == kFmacMul)
+                         return lv * rv;
+                     else if constexpr (kKind == kFmacMadd)
+-                        return static_cast<long double>(a[c]) + lv * rv;
++                        return static_cast<R>(a[c]) + lv * rv;
+                     else if constexpr (kKind == kFmacMsub)
+-                        return static_cast<long double>(a[c]) - lv * rv;
++                        return static_cast<R>(a[c]) - lv * rv;
+                     else if constexpr (kKind == kFmacOpmsub)
+-                        return c == 3u ? 0.0L : static_cast<long double>(a[c]) - lv * rv;
++                        return c == 3u ? static_cast<R>(0) : static_cast<R>(a[c]) - lv * rv;
+                     else
+-                        return c == 3u ? 0.0L : lv * rv;
++                        return c == 3u ? static_cast<R>(0) : lv * rv;
+                 });
+             }
+             uint32_t sticky = 0u;

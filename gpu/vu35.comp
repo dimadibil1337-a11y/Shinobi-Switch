@@ -1,0 +1,18 @@
+#version 430
+layout(local_size_x=64) in;
+struct Job { uvec4 col[4]; uvec4 vertex; }; // vertex.xyz and w=1
+struct Stage { uvec4 value; uvec4 signbits; uvec4 minimum; };
+struct Result { Stage stage[4]; uvec4 meta; };
+layout(std430,binding=0) readonly buffer Input { Job jobs[]; };
+layout(std430,binding=1) writeonly buffer Output { Result results[]; };
+const uint SIGN=0x80000000u, MAG=0x7fffffffu, FRAC=0x7fffffu;
+uint expn(uint a){return (a>>23)&255u;}
+uint norm(uint a){return expn(a)==0u?(a&SIGN):expn(a)==255u?((a&SIGN)|0x7f7fffffu):a;}
+bool nzNormal(uint a){return expn(a)>=2u&&expn(a)<=253u;}
+bool zz(uint a){return (a&MAG)==0u;}
+// exact guard: no out-of-normal nonzero intermediate accepted. RTZ magnitude reconstruction.
+uint mulRTZ(uint a,uint b,out bool valid){uint sign=(a^b)&SIGN;if(zz(a)||zz(b)){valid=true;return sign;}uint hi,lo;umulExtended((a&FRAC)|0x800000u,(b&FRAC)|0x800000u,hi,lo);uint sh=(hi&0x8000u)!=0u?24u:23u;int e=int(expn(a))+int(expn(b))-127+int(sh-23u);uint m=(hi<<(32u-sh))|(lo>>sh);valid=e>=2&&e<=253;return valid?sign|(uint(e)<<23)|(m&FRAC):sign;}
+uint jam(uint x,uint d){if(d==0u)return x;if(d>=32u)return x==0u?0u:1u;return (x>>d)|((x<<(32u-d))!=0u?1u:0u);}
+uint addRTZ(uint a,uint b,out bool valid){if(zz(a)&&zz(b)){valid=true;return (a&b)&SIGN;}if(zz(a)){valid=nzNormal(b);return b;}if(zz(b)){valid=nzNormal(a);return a;}if((a&MAG)<(b&MAG)){uint t=a;a=b;b=t;}int e=int(expn(a));uint d=expn(a)-expn(b),m=((a&FRAC)|0x800000u)<<3u,n=jam(((b&FRAC)|0x800000u)<<3u,d);if(((a^b)&SIGN)==0u){m+=n;if((m&0x8000000u)!=0u){m=jam(m,1u);e++;}}else{m-=n;if(m==0u){valid=true;return 0u;}uint sh=uint(26-findMSB(m));m<<=sh;e-=int(sh);}valid=e>=2&&e<=253;return valid?(a&SIGN)|(uint(e)<<23)|((m>>3u)&FRAC):a&SIGN;}
+uint zs(uint x){return (zz(x)?1u:0u)|((x&SIGN)!=0u?2u:0u);}
+void main(){uint id=gl_GlobalInvocationID.x;if(id>=uint(jobs.length())||id>=uint(results.length()))return;Job j=jobs[id];Result r;for(uint s=0u;s<4u;s++){r.stage[s].value=uvec4(0);r.stage[s].signbits=uvec4(0);r.stage[s].minimum=uvec4(0xffffffffu);}r.meta=uvec4(0);uvec4 acc=uvec4(0);bool valid=true;for(uint s=0u;s<4u;s++){uint m=s==3u?14u:15u;uint scalar=norm(j.vertex[s]);for(uint c=0u;c<4u;c++){if((m&(8u>>c))==0u)continue;bool pv=false,ov=false;uint p=mulRTZ(norm(j.col[s][c]),scalar,pv);uint v=p;if(s==0u){ov=pv;}else{v=addRTZ(norm(acc[c]),p,ov);ov=ov&&pv&&((zz(p)&&zz(v))||(nzNormal(v)&&expn(norm(acc[c]))<=expn(v)+16u));}if(!ov){valid=false;break;}acc[c]=v;r.stage[s].value[c]=v;r.stage[s].signbits[c]=(v&SIGN)|(s!=0u?(p&SIGN):0u);r.stage[s].minimum[c]=s!=0u?min(v&MAG,p&MAG):(v&MAG);}if(!valid)break;}r.meta.x=valid?1u:0u;results[id]=r;}
