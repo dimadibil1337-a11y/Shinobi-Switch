@@ -1,0 +1,25 @@
+name: Publish Hotsuma NX 0.0.4 source release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-hotsuma-0.0.4.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+      - name: Create source-only release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v0.0.4-hotsuma
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists"
+            exit 0
+          fi
+          gh release create "$tag" --target "${GITHUB_SHA}" --title "Hotsuma NX 0.0.4" --notes-file hotsuma-nx/RELEASE-0.0.4.md --latest hotsuma-nx/0.0.4.patch hotsuma-nx/BUILD.md
