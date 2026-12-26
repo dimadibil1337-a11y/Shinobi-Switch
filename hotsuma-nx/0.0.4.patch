@@ -1,0 +1,1587 @@
+diff --git a/host/gs.c b/host/gs.c
+index 358e3c4..288ce07 100644
+--- a/host/gs.c
++++ b/host/gs.c
+@@ -301,7 +301,6 @@ static void gif_all(struct Gif *G, const u8 *b, u32 n) { for (u32 i = 0; i < n;
+ enum { J_VIF = 1, J_P1, J_P2, J_P3, J_FRAME, J_WRAP, J_WORLD, J_VIFP, J_STRIP, J_GM, J_SKIN, J_SKR, J_SKM };
+ /* J_VIFP: a drawn VIF1 chain passed by pointer (one of 4 walker buffers; the VU thread frees it), so it is not copied a second time into the queue */
+ typedef struct { const u8 *b; u32 n, k, more; } VifP; static volatile int cpool_busy[4], walk_busy, pie_open[4];
+-#include <psp2/kernel/threadmgr.h>
+ typedef struct { u8 *b; u32 cap; volatile u32 head, tail; int gs, wk; volatile int *pm, *cm; void (*pre)(void); SceUID sg, sp; volatile int wg, wp; } Ring;     /* one producer, one consumer; head/tail count bytes.
+    gs: feeds the GS thread (else a VU1 thread); pm, cm: profile markers of the producer and consumer cores.
+    sg / sp: a waiting consumer (empty queue) / producer (full queue) sleeps on its semaphore and the other side wakes it (wg / wp: someone sleeps);
+@@ -312,7 +311,7 @@ static int nvu; void thr_add(SceUID t, const char *n); static u64 ptl[64][6]; st
+ static volatile int inflight, vu_pending;      /* frames handed over but not shown yet; drawn VIF1 chains the VU1 core has not finished */ static u64 w_get[3], w_put[2], w_main;
+ static u8 *ring_put_(Ring *r, int type, int flag, const void *d, u32 len, const void *d2, u32 len2);
+ /* the GS thread is woken for a picture's end or this much waiting work, not for every small record (each wake is two system calls). SEMAKB.txt (test) */
+-static u32 sema_kb = 16;
++static u32 sema_kb = 4;
+ /* h % cap without a divide (the A9 has none: % by a variable is a library call each record). Caps: 1, 4 MB (powers of two) and 6 MB = 3 << 21 */
+ static inline u32 rpos(const Ring *r, u32 h) { return r->cap == 6u << 20 ? ((h >> 21) % 3u) << 21 | (h & 0x1fffff) : h & (r->cap - 1); }
+ static u8 *ring_put(Ring *r, int type, int flag, const void *d, u32 len, const void *d2, u32 len2) { if (r->pre) r->pre();      /* pre: a record the producer is still gathering goes first (vu1.c k_send) */
+@@ -323,14 +322,14 @@ static u8 *ring_put_(Ring *r, int type, int flag, const void *d, u32 len, const
+         if (end < need) { if (r->cap - (h - t) >= end + need) { if (end >= 16) ((Rec *)(r->b + pos))->type = J_WRAP; __sync_synchronize(); r->head = h + end; continue; } }
+         else if (r->cap - (h - t) >= need) { Rec *c = (Rec *)(r->b + pos); c->len = len + len2; c->type = type; c->flag = flag; if (len) memcpy(c + 1, d, len); if (len2) memcpy((u8 *)(c + 1) + len, d2, len2);
+             __sync_synchronize(); r->head = h + need; if (r->sg) { __sync_synchronize(); if (r->wg && (!r->gs || type == J_FRAME || r->head - r->tail >= sema_kb << 10)) sceKernelSignalSema(r->sg, 1); } return (u8 *)(c + 1); }
+-        { u64 t0 = now_us(); if (r->sp) { r->wp = 1; __sync_synchronize(); if (r->tail == t) { SceUInt to = 1000; sceKernelWaitSema(r->sp, 1, &to); } r->wp = 0; } else sceKernelDelayThread(50); w_put[r->gs] += now_us() - t0; } } }
++        { u64 t0 = now_us(); if (r->sp) { r->wp = 1; __sync_synchronize(); if (r->tail == t) { SceUInt to = 250; sceKernelWaitSema(r->sp, 1, &to); } r->wp = 0; } else sceKernelDelayThread(50); w_put[r->gs] += now_us() - t0; } } }
+ /* us spent waiting: [0] the VU1 core's queue, [1] the GS core's */
+ static Rec *ring_get(Ring *r) { for (;;) { u32 h = r->head, t = r->tail; if (h != t) { __sync_synchronize(); u32 pos = rpos(r, t); Rec *c = (Rec *)(r->b + pos);
+             if (r->cap - pos < 16 || c->type == J_WRAP) { r->tail = t + (r->cap - pos); continue; } return c; } u64 t0 = now_us();
+ #ifdef PROF
+             *r->cm = r->gs ? 19987 : 19985;
+ #endif
+-            if (r->sg) { r->wg = 1; __sync_synchronize(); if (r->head == h) { SceUInt to = 1000; sceKernelWaitSema(r->sg, 1, &to); } r->wg = 0; } else sceKernelDelayThread(50); w_get[r->gs + 2 * r->wk] += now_us() - t0; } }
++            if (r->sg) { r->wg = 1; __sync_synchronize(); if (r->head == h) { SceUInt to = 250; sceKernelWaitSema(r->sg, 1, &to); } r->wg = 0; } else sceKernelDelayThread(50); w_get[r->gs + 2 * r->wk] += now_us() - t0; } }
+ static void ring_pop(Ring *r, Rec *c) { __sync_synchronize(); r->tail += 16 + ((c->len + 15) & ~15u); if (r->sp) { __sync_synchronize(); if (r->wp) sceKernelSignalSema(r->sp, 1); } }
+ #endif
+ /* ---- native world strips (vu1.c w_hook): triangles in view space, drawn without the world program. Record = WHdr + 3 WV per triangle.
+@@ -713,8 +712,8 @@ static void gs_dma_(int ch, u32 chcr, u32 madr, u32 qwc, u32 tadr, int draw) {
+     if (lite < 0) { lite = 1;
+         { const char *v = cfg("GMCAP"); gm_cap = v ? (u32)atoi(v) : 0; if (gm_cap) printf("-- GMCAP: world mesh pool full at %u vertices (test)\n", gm_cap); }
+ #ifdef __vita__
+-        FILE *f = fopen("ux0:data/shinobi/NOLITE.txt", "rb"); if (f) lite = 0, fclose(f);
+-        f = fopen("ux0:data/shinobi/NOHOOK.txt", "rb"); if (f) vr_hook = 0, fclose(f);     /* our own VU1 blocks off (host/vuhook.h) */
++        FILE *f = fopen("sdmc:/switch/Hotsuma-NX/NOLITE.txt", "rb"); if (f) lite = 0, fclose(f);
++        f = fopen("sdmc:/switch/Hotsuma-NX/NOHOOK.txt", "rb"); if (f) vr_hook = 0, fclose(f);     /* our own VU1 blocks off (host/vuhook.h) */
+ #else
+         if (getenv("NOLITE")) lite = 0;
+ #endif
+@@ -835,7 +834,7 @@ u64 gs_p1[3];      /* GS core, PATH1 records: count, qw, us (printed with the gs
+ static volatile int gs_stop, gs_parked;      /* app exit: the GS thread stops between records, so no GXM call runs while the process ends */
+ void gfx_quiesce(void) { if (!threaded) return; gs_stop = 1; for (int i = 0; i < 500 && !gs_parked; i++) sceKernelDelayThread(1000); }
+ static volatile u32 st_rtype, st_rn;      /* freeze watchdog (vgl.c): the record the GS thread is on, records so far */
+-static int gs_thread(SceSize n, void *a) { int gsl = 0; for (;;) { if (gs_stop) { gs_parked = 1; for (;;) sceKernelDelayThread(1000000); } Ring *q = QG[gsl]; Rec *c = ring_get(q); const u8 *d = (const u8 *)(c + 1); u32 len = c->len; gs_draw_gs = c->flag; st_rtype = c->type; st_rn++;
++static int gs_thread(SceSize n, void *a) { nx_gl_acquire(); int gsl = 0; for (;;) { if (gs_stop) { gs_parked = 1; for (;;) sceKernelDelayThread(1000000); } Ring *q = QG[gsl]; Rec *c = ring_get(q); const u8 *d = (const u8 *)(c + 1); u32 len = c->len; gs_draw_gs = c->flag; st_rtype = c->type; st_rn++;
+ #ifdef PROF
+         g_cur3 = 19988;
+ #endif
+@@ -871,17 +870,17 @@ static int core3_ok(void) { if (cfg("NOCORE3")) return 0;
+ static SceUID walk_tid;
+ void gfx_walk0(int on) { if (walk_tid <= 0) return; sceKernelChangeThreadPriority(walk_tid, on ? 0x10000101 : 0x100000FF);
+     sceKernelChangeThreadCpuAffinityMask(walk_tid, on ? SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 : SCE_KERNEL_CPU_MASK_USER_1); }
+-void gfx_threads(void) { char *e = getenv("NOTHREADS"); if (e) return; FILE *f = fopen("ux0:data/shinobi/NOTHREADS.txt", "rb"); if (f) { fclose(f); return; }
+-    f = fopen("ux0:data/shinobi/ONEVU.txt", "rb"); if (f) fclose(f); else nvu = 2;      /* ONEVU.txt: one VIF1/VU1 instance (core 1) */
++void gfx_threads(void) { char *e = getenv("NOTHREADS"); if (e) return; FILE *f = fopen("sdmc:/switch/Hotsuma-NX/NOTHREADS.txt", "rb"); if (f) { fclose(f); return; }
++    f = fopen("sdmc:/switch/Hotsuma-NX/ONEVU.txt", "rb"); if (f) fclose(f); else nvu = 2;      /* ONEVU.txt: one VIF1/VU1 instance (core 1) */
+     qw.wk = 1; qw.cap = 1 << 20; qw.b = memalign(64, qw.cap);
+-    { int on = cfg("SEMA") != 0; if (cfg("SEMAKB")) sema_kb = atoi(cfg("SEMAKB")); Ring *rr[5] = {&qw, QV[0], QV[1], QG[0], QG[1]}; for (int i = 0; on && i < 5; i++) { rr[i]->sg = sceKernelCreateSema("rg", 0, 0, 1, 0); rr[i]->sp = sceKernelCreateSema("rp", 0, 0, 1, 0); if (rr[i]->sg < 0 || rr[i]->sp < 0) rr[i]->sg = rr[i]->sp = 0; }
++    { int on = cfg("NOSEMA") == 0; if (cfg("SEMAKB")) sema_kb = atoi(cfg("SEMAKB")); Ring *rr[5] = {&qw, QV[0], QV[1], QG[0], QG[1]}; for (int i = 0; on && i < 5; i++) { rr[i]->sg = sceKernelCreateSema("rg", 0, 0, 1, 0); rr[i]->sp = sceKernelCreateSema("rp", 0, 0, 1, 0); if (rr[i]->sg < 0 || rr[i]->sp < 0) rr[i]->sg = rr[i]->sp = 0; }
+       printf("-- queues: %s\n", on && qw.sg ? "threads sleep on semaphores" : "threads poll (50 us)"); }
+     for (int i = 0; i < 2; i++) { QV[i]->cap = 6 << 20; QV[i]->b = memalign(64, QV[i]->cap); QG[i]->cap = 4 << 20; QG[i]->b = memalign(64, QG[i]->cap); QG[i]->gs = 1; }
+ #ifdef PROF
+     qw.pm = &g_cur; qw.cm = &g_cur2; qv.pm = qv_b.pm = &g_cur2; qv.cm = qg.pm = &g_cur2; qv_b.cm = qg_b.pm = &g_cur4; qg.cm = qg_b.cm = &g_cur3;
+ #endif
+-    tables(); fl[0].at = 1; fl_b[0].at = 1; threaded = 1;
+-    int c3 = core3_ok(); printf("-- core 3 (CapUnlocker): %s\n", c3 ? "found, VU B and the GS thread may use it" : "not available, 3-core layout");
++    nx_gl_release(); tables(); fl[0].at = 1; fl_b[0].at = 1; threaded = 1;
++    int c3 = 0; printf("-- core 3 (CapUnlocker): %s\n", c3 ? "found, VU B and the GS thread may use it" : "not available, 3-core layout");
+     sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_0);
+     const char *w0 = cfg("WALK0");      /* WALK0.txt n (test): the walker may also run on core 0 (idle ~30% of a frame) at priority 0x100000FF + n */
+     SceUID t = sceKernelCreateThread("walk", walk_thread, w0 ? 0x100000FF + atoi(w0) : 0x100000FF, 0x10000, 0, w0 ? SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 : SCE_KERNEL_CPU_MASK_USER_1, 0);
+diff --git a/host/host.c b/host/host.c
+index 5bdfdcd..6db0b7d 100644
+--- a/host/host.c
++++ b/host/host.c
+@@ -14,21 +14,13 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ #ifdef __vita__
+-#include <psp2/kernel/processmgr.h>
+-#include <psp2/kernel/clib.h>
+-#include <psp2/fiber.h>
+-#include <psp2/power.h>
+-#include <psp2/sysmodule.h>
+ #include <malloc.h>
+-int _newlib_heap_size_user = 112 << 20; unsigned int sceUserMainThreadStackSize = 4 << 20;
+-static int vprint(const char *f, ...) { char b[1024]; va_list a; va_start(a, f); int n = vsnprintf(b, sizeof b, f, a); va_end(a); sceClibPrintf("%s", b); return n; }
+-#define printf vprint
+-#define fflush(x) ((void)0)
+-#define _exit(n) sceKernelExitProcess(n)
+-#define exit(n) sceKernelExitProcess(n)
++#include "../nx/compat.h"
++unsigned int __nx_main_thread_stack_size = 4 << 20;
+ static u64 now_us(void) { return sceKernelGetProcessTimeWide(); }
+-typedef SceFiber CTX;
+-#define DIR "ux0:data/shinobi/"
++typedef NxFiber CTX;
++#define sceKernelExitProcess nx_exit
++#define DIR "sdmc:/switch/Hotsuma-NX/"
+ /* settings: the file DIR<name>.txt stands in for the PC's environment variable */
+ enum { NCFG = 256 };      /* names cached; past that a file is read every time */
+ static char *cfg_v[NCFG]; static const char *cfg_k[NCFG];
+@@ -272,7 +264,6 @@ static void w_frame(void) { static int st = -1; if (st < 0) { st = 0; if (getenv
+ 
+ u32 g_cnt[20064];
+ #ifdef PROF
+-#include <psp2/kernel/threadmgr.h>
+ volatile int g_cur = -1, g_cur2 = -1, g_cur3 = -1, g_cur4 = -1, g_cur5 = -1; static u32 hits[20065], hits2[20065], hits3[20065], hits4[20065], hits5[20065], nsamp;      /* markers: 2 walker + VU A, 3 GS, 4 VU B, 5 sound */ static volatile int sampling;     /* g_cur2: the drawing threads' marker */
+ static int sampler(SceSize n, void *p) { for (;;) { sceKernelDelayThread(100); if (sampling) { int k = g_cur; hits[k >= 0 && k < 20064 ? k : 20064]++; k = g_cur2; hits2[k >= 0 && k < 20064 ? k : 20064]++; k = g_cur3; hits3[k >= 0 && k < 20064 ? k : 20064]++; k = g_cur4; hits4[k >= 0 && k < 20064 ? k : 20064]++; k = g_cur5; hits5[k >= 0 && k < 20064 ? k : 20064]++; nsamp++; } } return 0; }
+ static int byhits(const void *a, const void *b) { u32 x = hits[*(int *)a], y = hits[*(int *)b]; return x < y ? 1 : x > y ? -1 : 0; }
+@@ -283,7 +274,7 @@ static const char *blkname(int k) { static char b[24]; snprintf(b, sizeof b, "vu
+ static const char *rawname(int k, const char *none) { static char b[8][32]; static int r; if (k == 20064) return none; r = (r + 1) & 7; snprintf(b[r], 32, "(marker %d)", k); return b[r]; }
+ static void prof_file(u32 *h, const char *fn, const char *none) { static int ix[20065]; static u32 h1[20065]; memcpy(h1, hits, sizeof hits); memcpy(hits, h, sizeof hits); for (int i = 0; i <= 20064; i++) ix[i] = i; qsort(ix, 20065, sizeof *ix, byhits);
+     FILE *pf = fopen(fn, "w"); for (int i = 0; pf && i < 200 && hits[ix[i]]; i++) fprintf(pf, "%5.1f%% %s\n", hits[ix[i]] * 100.0 / nsamp, ix[i] < g_nfn ? g_fn[ix[i]].name : ix[i] >= 19960 && ix[i] < 20064 ? secname(ix[i] - 19960) : ix[i] >= 17000 && ix[i] < 19960 ? blkname(ix[i] - 17000) : rawname(ix[i], none)); if (pf) fclose(pf); memcpy(hits, h1, sizeof hits); }
+-static void prof_report(void) { static int ix[20065]; prof_file(hits2, "ux0:data/shinobi/prof2.txt", "(none)"); prof_file(hits3, "ux0:data/shinobi/prof3.txt", "(none)"); prof_file(hits4, "ux0:data/shinobi/prof4.txt", "(none)"); prof_file(hits5, "ux0:data/shinobi/prof5.txt", "(none)"); prof_file(hits, "ux0:data/shinobi/prof.txt", "(runtime)");
++static void prof_report(void) { static int ix[20065]; prof_file(hits2, "sdmc:/switch/Hotsuma-NX/prof2.txt", "(none)"); prof_file(hits3, "sdmc:/switch/Hotsuma-NX/prof3.txt", "(none)"); prof_file(hits4, "sdmc:/switch/Hotsuma-NX/prof4.txt", "(none)"); prof_file(hits5, "sdmc:/switch/Hotsuma-NX/prof5.txt", "(none)"); prof_file(hits, "sdmc:/switch/Hotsuma-NX/prof.txt", "(runtime)");
+     for (int i = 0; i <= 20064; i++) ix[i] = i; qsort(ix, 20065, sizeof *ix, byhits);
+     printf("-- profile: %u samples\n", nsamp); for (int i = 0; i < 60 && hits[ix[i]]; i++) sceKernelDelayThread(20064), printf("  %5.1f%% %s\n", hits[ix[i]] * 100.0 / nsamp, ix[i] < g_nfn ? g_fn[ix[i]].name : ix[i] >= 19960 && ix[i] < 20064 ? secname(ix[i] - 19960) : "(runtime, idle)"); }
+ #endif
+@@ -307,8 +298,8 @@ typedef struct { u32 f, arg, when; } Alarm; static Alarm alarms[16];
+ int g_tick = SLICE; static u32 hsync; static u32 vsflag[2];
+ static u32 io[0x4000], gsr[0x800]; u8 spr[0x4000] __attribute__((aligned(16))); static u64 ngif, nvif, nother; static u64 switches;
+ #ifdef __vita__
+-static void yield_(void) { if (in_int) return; sceFiberReturnToThread(0, 0); }
+-static void run_(int b) { sceFiberRun(&T[b].u, 0, 0); }
++static void yield_(void) { if (in_int) return; nx_fiber_swap(&T[cur].u,&sched); }
++static void run_(int b) { nx_fiber_swap(&sched,&T[b].u); }
+ #else
+ static void yield_(void) { if (in_int) return; swapcontext(&T[cur].u, &sched); }
+ static void run_(int b) { swapcontext(&sched, &T[b].u); }
+@@ -318,8 +309,7 @@ static void tstart(int id, u32 arg) {
+     Thr *t = &T[id]; if (!t->hs) t->hs = malloc(1 << 21); memset(&t->c, 0, sizeof t->c); t->c.vf[0].f[3] = 1;
+     t->c.r[29].d[0] = t->stack + t->ssize - 32; t->c.r[4].d[0] = (u64)(s64)(s32)arg; t->prio = t->iprio; t->wake = 0; t->susp = 0;
+ #ifdef __vita__
+-    if (t->fib) sceFiberFinalize(&t->u); memset(&t->u, 0, sizeof t->u); t->fib = 1;
+-    if (_sceFiberInitializeImpl(&t->u, "guest", (SceFiberEntry *)tmain, id, t->hs, 1 << 21, 0) < 0) die("fiber init failed", id);
++    nx_fiber_init(&t->u,tmain,id,t->hs,1 << 21);
+ #else
+     getcontext(&t->u); t->u.uc_stack.ss_sp = t->hs; t->u.uc_stack.ss_size = 1 << 21; t->u.uc_link = 0; makecontext(&t->u, (void (*)(void))tmain, 1, id);
+ #endif
+@@ -619,13 +609,11 @@ static u16 buttons; u32 scriptpad(u32 f);
+ /* the Vita's own controls as a DualShock 2: PS2 bits are SELECT L3 R3 START UP RIGHT DOWN LEFT L2 R2 L1 R1 TRIANGLE CIRCLE CROSS SQUARE;
+    sticks go to an[] = right x, right y, left x, left y. L2/R2 = top left/top right of the front touchscreen, the rear pad = R2 if REAR.txt is there. */
+ #ifdef __vita__
+-#include <psp2/ctrl.h>
+-#include <psp2/touch.h>
+ static u32 realpad(u8 *an) { static int init; if (!init) { init = 1; sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE); sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START); sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START); }
+     SceCtrlData d; if (sceCtrlPeekBufferPositive(0, &d, 1) < 0) return 0;
+     static const u32 map[][2] = { {SCE_CTRL_SELECT, 1}, {SCE_CTRL_START, 8}, {SCE_CTRL_UP, 0x10}, {SCE_CTRL_RIGHT, 0x20}, {SCE_CTRL_DOWN, 0x40}, {SCE_CTRL_LEFT, 0x80},
+         {SCE_CTRL_LTRIGGER, 0x400}, {SCE_CTRL_RTRIGGER, 0x800}, {SCE_CTRL_TRIANGLE, 0x1000}, {SCE_CTRL_CIRCLE, 0x2000}, {SCE_CTRL_CROSS, 0x4000}, {SCE_CTRL_SQUARE, 0x8000} };
+-    u32 b = 0; for (unsigned i = 0; i < sizeof map / sizeof *map; i++) if (d.buttons & map[i][0]) b |= map[i][1];
++    u32 b = 0; for (unsigned i = 0; i < sizeof map / sizeof *map; i++) if (d.buttons & map[i][0]) b |= map[i][1]; if (d.buttons & SCE_CTRL_ZL) b |= 0x100; if (d.buttons & SCE_CTRL_ZR) b |= 0x200; if (d.buttons & SCE_CTRL_L3) b |= 2; if (d.buttons & SCE_CTRL_R3) b |= 4;
+     SceTouchData t; if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &t, 1) > 0) for (unsigned i = 0; i < t.reportNum; i++) if (t.report[i].y < 544) b |= t.report[i].x < 960 ? 0x100 : 0x200;   /* screen is 1920x1088 in touch units: top half only */
+     if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &t, 1) > 0) for (unsigned i = 0; i < t.reportNum && cfg("REAR"); i++) if (t.report[i].x > 200 && t.report[i].x < 1720 && t.report[i].y > 200 && t.report[i].y < 800) b |= 0x200;   /* rear pad = R2, without its edges, where the fingers rest. Only with REAR.txt: D-pad Down does the same, and a resting finger cannot press that */
+     an[0] = d.rx; an[1] = d.ry; an[2] = d.lx; an[3] = d.ly; return b; }
+@@ -745,12 +733,11 @@ struct gcov_info; extern const struct gcov_info *const __start_gcov_info[], *con
+ void __gcov_info_to_gcda(const struct gcov_info *, void (*)(const char *, void *), void (*)(const void *, unsigned, void *), void *(*)(unsigned, void *), void *);
+ void __gcov_filename_to_gcfn(const char *, void (*)(const void *, unsigned, void *), void *);
+ static void pgo_w(const void *d, unsigned n, void *f) { fwrite(d, 1, n, f); } static void pgo_n(const char *s, void *f) { __gcov_filename_to_gcfn(s, pgo_w, f); } static void *pgo_a(unsigned n, void *f) { (void)f; return malloc(n); }
+-void pgo_dump(void) { FILE *f = fopen("ux0:data/shinobi/pgo.bin", "wb"); if (!f) return; setvbuf(f, 0, _IOFBF, 1 << 18); int n = 0; for (const struct gcov_info *const *i = __start_gcov_info; i < __stop_gcov_info; i++, n++) __gcov_info_to_gcda(*i, pgo_n, pgo_w, pgo_a, f); long z = ftell(f); fclose(f); printf("-- PGO: %d files, %ld bytes written\n", n, z); }
++void pgo_dump(void) { FILE *f = fopen("sdmc:/switch/Hotsuma-NX/pgo.bin", "wb"); if (!f) return; setvbuf(f, 0, _IOFBF, 1 << 18); int n = 0; for (const struct gcov_info *const *i = __start_gcov_info; i < __stop_gcov_info; i++, n++) __gcov_info_to_gcda(*i, pgo_n, pgo_w, pgo_a, f); long z = ftell(f); fclose(f); printf("-- PGO: %d files, %ld bytes written\n", n, z); }
+ #endif
+ int main(int ac, char **av) {
+ #ifdef __vita__
+-    { unsigned x; __asm__ volatile("vmrs %0, fpscr" : "=r"(x)); if (cfg("NODN")) { x &= ~(1u << 25); __asm__ volatile("vmsr fpscr, %0" : : "r"(x)); }     /* NODN.txt (diag): VFP NaNs keep their bits, as on the PC */
+-      printf("-- fpscr %08x (FZ %d DN %d)\n", x, x >> 24 & 1, x >> 25 & 1); }
++    nx_platform_init(); mkdir(DIR,0777); freopen(DIR "hotsuma.log","w",stdout); freopen(DIR "errors.log","w",stderr);
+ #endif
+ #ifndef __vita__
+     if (getenv("FTZ")) { unsigned x; __asm__ volatile("stmxcsr %0" : "=m"(x)); x |= 0x8040; __asm__ volatile("ldmxcsr %0" : : "m"(x)); }     /* FTZ=1 (PC diag): flush denormals like the Vita's NEON/VFP RunFast mode */
+@@ -761,11 +748,11 @@ int main(int ac, char **av) {
+ #endif
+ #ifdef __vita__
+     static char *va[] = {0, DIR "disc.iso", DIR "SLUS_204.59"}; av = va; { FILE *t = fopen(va[1], "rb"); if (t) fclose(t); else { const char *i = any_iso(); va[1] = i ? (char *)i : DIR "disc.slice"; } }
+-    scePowerSetArmClockFrequency(444); scePowerSetBusClockFrequency(222); if (cfg("GPUMHZ")) scePowerSetGpuClockFrequency(atoi(cfg("GPUMHZ"))); printf("-- cpu %d MHz, bus %d, gpu %d\n", scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency()); sceSysmoduleLoadModule(SCE_SYSMODULE_FIBER);
++    printf("-- Switch native Cortex-A57; stock clocks\n");
+ #ifdef PROF
+     { SceUID t = sceKernelCreateThread("sampler", sampler, 100, 0x4000, 0, SCE_KERNEL_CPU_MASK_USER_0, 0); if (t < 0) printf("sampler thread: %x\n", t); sceKernelStartThread(t, 0, 0); }
+ #endif
+-    if (!cfg("NODRAW")) { void gfx_threads(void); void menu_start(int); be_init(); FILE *t = fopen(va[1], "rb"); menu_start(t != 0); if (t) fclose(t); gfx_threads(); }
++    if (!cfg("NODRAW")) { void gfx_threads(void); void menu_start(int); be_init(); FILE *t = fopen(va[1], "rb"); menu_start(t != 0); if (t) fclose(t); nx_fg_configure(cfg("NOFRAMEGEN") == 0); gfx_threads(); }
+     M = memalign(4096, RAM + 0x10000); memset(M, 0, RAM + 0x10000);
+ #else
+     M = mmap(0, RAM + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+diff --git a/host/menu.c b/host/menu.c
+index 498df61..331f5fb 100644
+--- a/host/menu.c
++++ b/host/menu.c
+@@ -1,7 +1,6 @@
+ /* Vita settings screen: hold L + R while the game starts. Each setting is the same DIR<name>.txt file the rest of the code reads with
+    cfg(), so the screen only creates or deletes those files. Also shows an error screen when the disc image is missing. Included by vgl.c. */
+ #include "font.h"
+-#include <psp2/ctrl.h>
+ static u32 *mn_px;      /* 960x544 RGBA, drawn on the CPU and shown as one texture */
+ static void mn_text(int x, int y, const char *s, u32 col) {
+     for (; *s; s++, x += 16) { int ch = *s; if (ch < 32 || ch > 126) ch = '?'; const unsigned short *g = font16[ch - 32];
+@@ -25,32 +24,81 @@ static void mn_set(const char *k, int on) { char p[96]; snprintf(p, sizeof p, DI
+ static void menu_nodisc(void) {
+     if (!mn_px) mn_px = malloc(960 * 544 * 4);
+     for (;;) { mn_clear(); mn_text(60, 120, "Shinobi: no disc image found.", 0xff6060ff);
+-        mn_text(60, 200, "Copy your own dump of Shinobi (USA) to", 0xffe0e0e0); mn_text(60, 240, "  ux0:data/shinobi/ (any name ending in .iso)", 0xffffffff);
++        mn_text(60, 200, "Copy your own dump of Shinobi (USA) to", 0xffe0e0e0); mn_text(60, 240, "  sdmc:/switch/Hotsuma-NX/disc.iso", 0xffffffff);
+         mn_text(60, 420, "START: quit", 0xffa0a0a0); mn_show(); SceCtrlData d; sceCtrlPeekBufferPositive(0, &d, 1); if (d.buttons & SCE_CTRL_START) sceKernelExitProcess(0); } }
++/* Crimson / ink launcher: both pads and buttons, no game rendering until launch. */
++static void mn_rect(int x,int y,int w,int h,u32 c){
++    for(int j=y;j<y+h&&j<544;j++)if(j>=0)for(int i=x;i<x+w&&i<960;i++)if(i>=0)mn_px[j*960+i]=c;
++}
++static void mn_small(int x,int y,const char *s,u32 c){
++    for(;*s;s++,x+=8){int ch=(unsigned char)*s;if(ch<32||ch>126)ch='?';const unsigned short *g=font16[ch-32];
++        for(int r=0;r<16;r++) for(int b=0;b<8;b++) if((g[r*2]|g[r*2+1])&(3u<<(14-b*2)))if(x+b>=0&&x+b<960&&y+r>=0&&y+r<544)mn_px[(y+r)*960+x+b]=c;}
++}
++static void mn_bg(void){
++    for(int y=0;y<544;y++)for(int x=0;x<960;x++){
++        int dx=x-200,dy=y-208,d=dx*dx+dy*dy; unsigned grain=((x*17+y*31)^(x*y))&7;
++        unsigned r=12+grain+(d<143*143?51:0),g=10+grain+(d<143*143?3:0),b=14+grain;
++        if(x<406 && y>310+((x*13)%41))r/=2,g/=2,b/=2;
++        mn_px[y*960+x]=0xff000000|(b<<16)|(g<<8)|r;
++    }
++    /* Scarlet moon, three stylised blade slashes and angular border. */
++    for(int y=110;y<350;y++){int x=310-(y-110)*3/4;mn_rect(x,y,5,1,0xff293cb6);mn_rect(x+13,y,2,1,0xff606cce);}
++    mn_rect(0,0,960,5,0xff253bc1);mn_rect(0,539,960,5,0xff253bc1);
++    mn_rect(405,22,2,500,0xff263c8d);
++}
++static int mn_num(const char *k,int max){char p[96];snprintf(p,sizeof p,DIR "%s.txt",k);FILE*f=fopen(p,"rb");int n=0;if(f){if(fscanf(f,"%d",&n)!=1)n=0;fclose(f);}return n>=0&&n<=max?n:0;}
++static void mn_value(const char*k,int n){char p[96];snprintf(p,sizeof p,DIR "%s.txt",k);if(!n){remove(p);return;}FILE*f=fopen(p,"wb");if(f){fprintf(f,"%d\n",n);fclose(f);}}
+ static void menu_run(void) {
+-    SceCtrlData d; sceCtrlPeekBufferPositive(0, &d, 1); if (!cfg("MENU") && (d.buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)) != (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)) return;      /* MENU.txt (test): always */
+-    if (!mn_px) mn_px = malloc(960 * 544 * 4);
+-    static const struct { const char *key, *name, *help; int inv; } it[] = {
+-        {"WIDE", "Widescreen 16:9", "Wider view; the HUD is kept round, menus stretch.", 0},
+-        {"NOMOVIE", "Movies", "Off skips every movie.", 1},
+-        {"MONO", "Mono sound", "Both speakers play the whole mix.", 0},
+-        {"NODPADLR", "D-pad Up = L2, Down = R2", "In play: Up casts, Down switches target. Off: as on PS2.", 1},
+-        {"REAR", "Rear touch = R2 (target)", "Same as D-pad Down, on the rear touchpad.", 0},
+-        {"INVX", "Camera: invert left/right", "In play: the right stick turns the camera the other way.", 0},
+-        {"INVY", "Camera: invert up/down", "In play: the right stick tilts the camera the other way.", 0},
+-        {"HMIST", "Faster level 2 mist", "Level 2 mist drawn at half size: faster, a little softer.", 0} };
+-    enum { N = sizeof it / sizeof *it }; int sel = 0; u32 old = d.buttons;
+-    for (;;) { sceCtrlPeekBufferPositive(0, &d, 1); u32 nw = d.buttons & ~old; old = d.buttons;
+-        if (nw & SCE_CTRL_DOWN) sel = (sel + 1) % (N + 1); if (nw & SCE_CTRL_UP) sel = (sel + N) % (N + 1);
+-        if (nw & SCE_CTRL_CROSS) { if (sel == N) break; mn_set(it[sel].key, !mn_file(it[sel].key)); }
+-        if (nw & (SCE_CTRL_START | SCE_CTRL_CIRCLE)) break;
+-        mn_clear(); mn_text(60, 40, "SHINOBI - settings", 0xffffffff); mn_text(60, 76, "unofficial fan port, alpha", 0xff9090a0); mn_text(60, 108, "Drawn with vitaGL. Thank you, Rinnegatamante!", 0xff9090a0);
+-        for (int i = 0; i <= N; i++) { u32 col = i == sel ? 0xff40c0ff : 0xffe0e0e0; int y = 150 + i * 34;
+-            if (i == N) { mn_text(80, y + 16, "Start the game", col); break; }
+-            int on = mn_file(it[i].key) ^ it[i].inv; char b[64]; snprintf(b, sizeof b, "%-26s %s", it[i].name, on ? "ON" : "OFF"); mn_text(80, y, b, col); }
+-        if (sel < N) mn_text(60, 470, it[sel].help, 0xffa0a0a0);
+-        mn_text(60, 506, "UP/DOWN choose  X change  START play", 0xff808080); mn_show(); }
+-    cfg_forget(); }
++    SceCtrlData d;sceCtrlPeekBufferPositive(0,&d,1);
++    if(cfg("NOMENU") && (d.buttons&(SCE_CTRL_LTRIGGER|SCE_CTRL_RTRIGGER))!=(SCE_CTRL_LTRIGGER|SCE_CTRL_RTRIGGER))return;
++    if(!mn_px)mn_px=malloc(960*544*4);if(!mn_px)return;
++    static const struct {const char *key,*name,*help;int inv,choices;const char *val[4];} rows[]={
++      {"WIDE","ASPECT RATIO","16:9 expands the game view, not just the image.",0,2,{"4:3","16:9"}},
++      {"NXRES","RENDER QUALITY","Actual internal resolution; high modes may cost FPS.",0,4,{"960x544","720x408","1440x816","1920x1088"}},
++      {"NXFILTER","TEXTURE FILTER","Original PS2 filtering, smoother, or sharp pixels.",0,3,{"Original","Linear","Nearest"}},
++      {"NXFULLMIST","FOG QUALITY","Optimized merges layers; original draws every layer.",0,2,{"Optimized","Original"}},
++      {"NOFRAMEGEN","FRAME GENERATION","Adaptive GPU interpolation. Does not count as real FPS.",1,2,{"Off","Adaptive 2x"}},
++      {"NXFPS","FPS COUNTER","Top-right: source FPS and interpolated FPS separately.",0,2,{"Off","On"}},
++      {"NXDUMPTEX","DUMP TEXTURES","Save decoded RGBA PNG to textures-dump. Can cause stalls.",0,2,{"Off","On"}},
++      {"NXHDTEX","HD TEXTURE PACK","Load matching PNG in textures-hd. Same aspect required.",0,2,{"Off","On"}},
++      {"NOMOVIE","CUTSCENES","Enable original video cutscenes.",1,2,{"Off","On"}},
++      {"MONO","SOUND","Original stereo or mono output.",0,2,{"Stereo","Mono"}},
++      {"NODPADLR","D-PAD MAPPING","Up casts, Down switches target; or original PS2 mapping.",1,2,{"PS2","NX"}},
++      {"INVX","CAMERA X","Invert horizontal camera movement.",0,2,{"Normal","Invert"}},
++      {"INVY","CAMERA Y","Invert vertical camera movement.",0,2,{"Normal","Invert"}},
++      {"NOMENU","SHOW LAUNCHER","Skip menu next boot; hold L+R to restore it.",1,2,{"Off","On"}}
++    };
++    enum {N=sizeof rows/sizeof *rows, VISIBLE=7};int sel=0,base=0,vals[N];u32 old=d.buttons;
++    for(int i=0;i<N;i++)vals[i]=rows[i].choices>2?mn_num(rows[i].key,rows[i].choices-1):(mn_file(rows[i].key)^rows[i].inv);
++    for(;;){
++      sceCtrlPeekBufferPositive(0,&d,1);u32 nw=d.buttons&~old;old=d.buttons;
++      if(nw&SCE_CTRL_DOWN)sel=(sel+1)%(N+1);if(nw&SCE_CTRL_UP)sel=(sel+N)%(N+1);
++      if(nw&SCE_CTRL_START)break;
++      if(nw&(SCE_CTRL_CIRCLE|SCE_CTRL_CROSS)){if(sel==N)break;vals[sel]=(vals[sel]+1)%rows[sel].choices;}
++      if(sel<N&&(nw&(SCE_CTRL_LEFT|SCE_CTRL_RIGHT)))vals[sel]=(vals[sel]+rows[sel].choices+(nw&SCE_CTRL_LEFT?-1:1))%rows[sel].choices;
++      if(nw&SCE_CTRL_SQUARE){for(int i=0;i<N;i++)vals[i]=rows[i].inv;/* stock 0.0.3 settings */}
++      if(sel<base)base=sel;if(sel>=base+VISIBLE)base=sel-VISIBLE+1;
++      mn_bg();mn_small(42,40,"H O T S U M A   N X    /    0.0.4",0xffaaaaca);
++      mn_text(40,76,"SHINOBI",0xffd9e3ed);mn_rect(43,115,300,3,0xff283cbb);
++      mn_small(42,129,"THE SCARLET BLADE",0xff7c84db);
++      mn_small(42,375,"NATIVE SWITCH RECOMPILATION",0xffb7bac8);
++      mn_small(42,399,"VU10  /  GPU SKINNING",0xffa0a0a6);
++      mn_small(42,423,"STOCK CLOCKS",0xffa0a0a6);
++      mn_small(42,475,"+ START GAME    Y RESET",0xffe6e2de);
++      mn_small(435,38,"OPTIONS  /  GRAPHICS & GAMEPLAY",0xffdedce5);
++      char count[32];snprintf(count,sizeof count,"%02d / %02d",sel+1,N+1);mn_small(858,38,count,0xff909098);
++      for(int j=0;j<VISIBLE&&base+j<=N;j++){
++        int i=base+j,y=76+j*48;int active=sel==i;
++        mn_rect(430,y,500,43,active?0xff24356d:0xff201c20);if(active)mn_rect(430,y,4,43,0xff3449e5);
++        mn_small(446,y+5,i==N?"START GAME":rows[i].name,active?0xfff0f0f2:0xffadaeb8);
++        if(i<N){mn_small(446,y+23,rows[i].val[vals[i]],active?0xff8598ff:0xffd6d5dc);if(active)mn_small(881,y+23,"< >",0xff9aabff);}
++      }
++      mn_rect(430,426,500,52,0xff1a171b);if(sel<N)mn_small(444,440,rows[sel].help,0xffb7b6bf);else mn_small(444,440,"Launch with these saved settings.",0xffc7cfdf);
++      mn_small(430,504,"D-PAD: SELECT     A/B: CHANGE     +: PLAY",0xffa8a6af);mn_show();
++    }
++    for(int i=0;i<N;i++){if(rows[i].choices>2)mn_value(rows[i].key,vals[i]);else mn_set(rows[i].key,vals[i]^rows[i].inv);}
++    cfg_forget();free(mn_px);mn_px=NULL;
++}
+ /* every shader the game is known to use (program() numbers, from the "prog n first used" log lines of all 28 areas), made before the game starts: one made in
+    mid-play froze the picture ~160 ms. First start after an install: some seconds, with a message; later ones read them from shaders.bin (a few ms). NOSHP.txt = off */
+ static const unsigned short shp[] = {
+@@ -64,10 +112,15 @@ static int shaders_done(void) {
+ static void shaders_ready(void) {
+     if (cfg("NOSHP")) return; const int n = sizeof shp / sizeof *shp; u64 t0 = now_us(), ts = 0;
+     for (int i = 0; i < n; i++) { int k = shp[i], r = k % 160, t = r >> 4;
+-        if (!is_splashscreen_active && now_us() - t0 > 400000 && now_us() - ts > 500000) { char b[64]; if (!mn_px) mn_px = malloc(960 * 544 * 4); if (mn_px) { mn_clear(); mn_text(60, 220, "Preparing graphics (first start only)", 0xffffffff); snprintf(b, sizeof b, "%d of %d", i, n); mn_text(60, 270, b, 0xffa0a0a0); mn_text(60, 400, "Thank you, Rinnegatamante!", 0xff40c0ff); mn_text(60, 440, "Everything you see is drawn with his vitaGL.", 0xffe0e0e0); mn_show(); } ts = now_us(); }
++        if (!is_splashscreen_active && now_us() - t0 > 400000 && now_us() - ts > 500000) { char b[64]; if (!mn_px) mn_px = malloc(960 * 544 * 4); if (mn_px) { mn_clear(); mn_text(60, 220, "Preparing graphics (first start only)", 0xffffffff); snprintf(b, sizeof b, "%d of %d", i, n); mn_text(60, 270, b, 0xffa0a0a0); mn_text(60, 400, "Hotsuma Vita / Switch port", 0xff40c0ff); mn_text(60, 440, "Preparing Mesa shader programs.", 0xffe0e0e0); mn_show(); } ts = now_us(); }
+         int q = program(t > 0, t ? (t - 1) >> 1 : 0, t ? (t - 1) & 1 : 0, r >> 3 & 1, r & 7, k % 1280 / 160, k / 1280); if (q != k) printf("-- shader list: %d gives %d\n", k, q); }
+     if (mm.on < 0) mm_init();
+     if (shc.on && !shaders_done()) { FILE *f = fopen(SHC_F, "ab"); if (f) { u64 k = shp_key(); u32 l = 4; fwrite(&k, 8, 1, f); fwrite(&l, 4, 1, f); fwrite(&l, 4, 1, f); fclose(f); } }
+-    printf("-- vitaGL logo %s\n", is_splashscreen_active ? "shown meanwhile" : "not shown"); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);      /* (the first draw: the logo fades out here) */
++    printf("-- Graphics logo %s\n", is_splashscreen_active ? "shown meanwhile" : "not shown"); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);      /* (the first draw: the logo fades out here) */
+     printf("-- shaders ready: %d programs in %.0f ms (%u compiled, %u from the card)\n", n, (now_us() - t0) / 1e3, shc.comp, shc.hit); }
+-void menu_start(int have_disc) { if (!have_disc) menu_nodisc(); menu_run(); shaders_ready(); }
++void menu_start(int have_disc) { if (!have_disc) menu_nodisc(); menu_run();
++    shaders_ready();
++    nx_texture_configure(cfg("NXDUMPTEX")!=0,cfg("NXHDTEX")!=0);
++    nx_fps_configure(cfg("NXFPS")!=0);nx_render_configure(mn_num("NXRES",3));
++    gls_forget();glDisable(GL_SCISSOR_TEST);glViewport(0,0,960,544);glDepthMask(1);glColorMask(1,1,1,1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);vp_game();glEnable(GL_SCISSOR_TEST);
++}
+diff --git a/host/snd.c b/host/snd.c
+index 419cbf9..a202f8a 100644
+--- a/host/snd.c
++++ b/host/snd.c
+@@ -3,8 +3,6 @@
+    PC: SNDWAV=<file> writes what would be heard (800 frames per vertical blank) to a WAV, for checks.
+    Format notes (ADX header, 4-bit ADPCM with 18-byte frames, 13-bit scale, rounded filter coefficients, loop points of version 3/4 headers): vgmstream's ADX docs. */
+ #ifdef __vita__
+-#include <psp2/audioout.h>
+-#include <psp2/io/fcntl.h>
+ typedef SceKernelLwMutexWork LOCK_T; static LOCK_T snd_lk;
+ #define LOCK() sceKernelLockLwMutex(&snd_lk, 1, 0)
+ #define UNLOCK() sceKernelUnlockLwMutex(&snd_lk, 1)
+diff --git a/host/vgl.c b/host/vgl.c
+index 1378d11..7713887 100644
+--- a/host/vgl.c
++++ b/host/vgl.c
+@@ -1,8 +1,8 @@
+ /* Vita: what the GS draws, through vitaGL. Included by gs.c. Triangles and sprites are batched while the GS state stays the same;
+    textures are decoded from the emulated GS memory and kept until the pages under them change content.
+    Colours keep the PS2 scale: 0x80 is 1.0, in vertex colours and in texture alpha. */
+-#include <vitaGL.h>
+-#include <psp2/display.h>
++#include "../nx/glbridge.h"
++#include "../nx/texture_mod.h"
+ #ifdef PROF        /* the GS core has its own profile marker */
+ #define GTBEG(k) TBEGM(g_cur3, k)
+ #define GTEND TEND
+@@ -13,63 +13,26 @@
+ /* vitaGL's spinning logo, shown only while the shaders are made (first start, or after an update changed them: menu.c shaders_ready).
+    vglInit calls this (mk.sh: --wrap). The logo's own thread draws it until our first draw, then it fades out. Nothing here may draw before that:
+    a second drawer can block the display queue. */
+-extern GLboolean is_splashscreen_active; void __real_invoke_splashscreen(void); static int shaders_done(void);
+-void __wrap_invoke_splashscreen(void) { if (!shaders_done()) __real_invoke_splashscreen(); }
+-
++static int shaders_done(void);
+ typedef struct { float x, y, z, w, s, t, q; u8 c[4]; float f; } BV;      /* w: 1, except native world triangles (be_world), which the GPU clips */
+ #define NBV 30000
+ static BV bv[NBV]; static int nbv;
+ static struct St { u64 tex0, clamp, tex1, alpha, test, frame, zbuf, fogcol, texa; u32 prim; } bst, want;
+ /* ---- shaders: one program per combination of what the pixel needs ---- */
+ static const char *vsrc =
+-    "void main(float4 aPos, float3 aStq, float4 aCol, float aFog, uniform float4 uXf,\n"
+-    " float4 out gl_Position : POSITION, float3 out vStq : TEXCOORD0, float4 out vCol : COLOR, float out vFog : TEXCOORD1) {\n"
+-    " gl_Position = float4(aPos.x * uXf.x + uXf.z * aPos.w, aPos.y * uXf.y + uXf.w * aPos.w, aPos.z, aPos.w); vStq = aStq; vCol = aCol * (255.0 / 128.0); vFog = aFog; }\n";
++    "in vec4 aPos;\nin vec3 aStq;\nin vec4 aCol;\nin float aFog;\nuniform vec4 uXf;\nout vec3 vStq;\nout vec4 vCol;\nout float vFog;\n\nvoid main() {\ngl_Position = vec4(aPos.x * uXf.x + uXf.z * aPos.w, aPos.y * uXf.y + uXf.w * aPos.w, aPos.z, aPos.w); vStq = aStq; vCol = aCol * (255.0 / 128.0); vFog = aFog; \ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n}\n";
+ static const char *fsrc =
+-    "#if HALF\n#define H3 half3\n#define H4 half4\n#define H1 half\n#else\n#define H3 float3\n#define H4 float4\n#define H1 float\n#endif\n"
+-    "float4 main(float3 vStq : TEXCOORD0, H4 vCol : COLOR, H1 vFog : TEXCOORD1, uniform sampler2D uTex, uniform H4 uFog, uniform float uRef) : COLOR {\n"
+-    " H3 rgb = vCol.rgb; float a = vCol.a;\n"      /* HALF: colour in half precision; alpha stays float (alpha test edges) */
+-    "#if TME\n#if Q1\n float4 t = tex2D(uTex, vStq.xy);\n#else\n float4 t = tex2D(uTex, vStq.xy / vStq.z);\n#endif\n H3 tc = t.rgb;\n"
+-    "#if TFX == 0\n rgb = tc * rgb;\n#elif TFX == 1\n rgb = tc;\n#else\n rgb = tc * rgb + (H1)a;\n#endif\n"
+-    "#if TCC\n#if TFX == 0\n a = t.a * a;\n#elif TFX == 2\n a = t.a + a;\n#else\n a = t.a;\n#endif\n#endif\n#endif\n"
+-    "#if FGE\n rgb = lerp(uFog.rgb, rgb, vFog);\n#endif\n"
+-    "#if ATST == 2\n if (a * 128.0 >= uRef) discard;\n#elif ATST == 3\n if (a * 128.0 > uRef) discard;\n#elif ATST == 4\n if (abs(a * 128.0 - uRef) > 0.5) discard;\n"
+-    "#elif ATST == 5\n if (a * 128.0 < uRef) discard;\n#elif ATST == 6\n if (a * 128.0 <= uRef) discard;\n#elif ATST == 7\n if (abs(a * 128.0 - uRef) < 0.5) discard;\n#endif\n"
+-    " return float4(rgb, a); }\n";
++    "#if HALF\n#define H3 vec3\n#define H4 vec4\n#define H1 float\n#else\n#define H3 vec3\n#define H4 vec4\n#define H1 float\n#endif\nin vec3 vStq;\nin H4 vCol;\nin H1 vFog;\nuniform sampler2D uTex;\nuniform H4 uFog;\nuniform float uRef;\nout vec4 nxFrag;\n\nvoid main() {\nH3 rgb = vCol.rgb; float a = vCol.a;\n#if TME\n#if Q1\n vec4 t = texture(uTex, vStq.xy);\n#else\n vec4 t = texture(uTex, vStq.xy / vStq.z);\n#endif\n H3 tc = t.rgb;\n#if TFX == 0\n rgb = tc * rgb;\n#elif TFX == 1\n rgb = tc;\n#else\n rgb = tc * rgb + float(a);\n#endif\n#if TCC\n#if TFX == 0\n a = t.a * a;\n#elif TFX == 2\n a = t.a + a;\n#else\n a = t.a;\n#endif\n#endif\n#endif\n#if FGE\n rgb = mix(uFog.rgb, rgb, vFog);\n#endif\n#if ATST == 2\n if (a * 128.0 >= uRef) discard;\n#elif ATST == 3\n if (a * 128.0 > uRef) discard;\n#elif ATST == 4\n if (abs(a * 128.0 - uRef) > 0.5) discard;\n#elif ATST == 5\n if (a * 128.0 < uRef) discard;\n#elif ATST == 6\n if (a * 128.0 <= uRef) discard;\n#elif ATST == 7\n if (abs(a * 128.0 - uRef) < 0.5) discard;\n#endif\n nxFrag = vec4(rgb, a); return; }\n";
+ /* converted world meshes (gs.c gm): the world program's vertex math, model space -> clip space. uX/Y/Z/W: the whole transform in rows; uM: to view
+    space, for the fog distance only; uC: both colour scales; uF: fog add, scale, min, max; uUv: UV offset. Colour and fog are cut to whole steps like the
+    world program's ftoi (+0.002: C / 255 comes back a hair low for some C) */
+ static const char *gm_vsrc =
+-    "void main(float3 aPos, float2 aUv, float4 aCol, uniform float4 uX, uniform float4 uY, uniform float4 uZ, uniform float4 uW,\n"
+-    " uniform float4 uM0, uniform float4 uM1, uniform float4 uM2, uniform float4 uC, uniform float4 uF, uniform float4 uUv,\n"
+-    " float4 out gl_Position : POSITION, float3 out vStq : TEXCOORD0, float4 out vCol : COLOR, float out vFog : TEXCOORD1) {\n"
+-    " float4 p = float4(aPos, 1); gl_Position = float4(dot(p, uX), dot(p, uY), dot(p, uZ), dot(p, uW));\n"
+-    " float3 t = float3(dot(p, uM0), dot(p, uM1), dot(p, uM2)); vFog = floor(clamp(uF.x + uF.y / length(t), uF.z, uF.w)) * (1.0 / 255.0);\n"
+-    " vCol = floor(aCol * uC + 0.002) * (1.0 / 128.0); vStq = float3(aUv * (1.0 / 4096.0) + uUv.xy, 1); }\n";
++    "in vec3 aPos;\nin vec2 aUv;\nin vec4 aCol;\nuniform vec4 uX;\nuniform vec4 uY;\nuniform vec4 uZ;\nuniform vec4 uW;\nuniform vec4 uM0;\nuniform vec4 uM1;\nuniform vec4 uM2;\nuniform vec4 uC;\nuniform vec4 uF;\nuniform vec4 uUv;\nout vec3 vStq;\nout vec4 vCol;\nout float vFog;\n\nvoid main() {\nvec4 p = vec4(aPos, 1); gl_Position = vec4(dot(p, uX), dot(p, uY), dot(p, uZ), dot(p, uW));\n vec3 t = vec3(dot(p, uM0), dot(p, uM1), dot(p, uM2)); vFog = floor(clamp(uF.x + uF.y / length(t), uF.z, uF.w)) * (1.0 / 255.0);\n vCol = floor(aCol * uC + 0.002) * (1.0 / 128.0); vStq = vec3(aUv * (1.0 / 4096.0) + uUv.xy, 1); \ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n}\n";
+ /* skinned strips (gs.c sk): the skinning program's vertex math. uM: the record's matrices (4 columns each); per vertex up to three, weighted
+    (aW, aM). uX..uW: view space -> clip space as be_world. uL: light direction, w = 1 unlit; uLc: light colour; uA: ambient; uK, uS: the colour
+    scales (min 1 between them); uF: fog add, scale, min, max; uE: env-map UV scale (xy) and add (zw) over the view-space normal; uUv: UV add (xy), z = env map */
+ static const char *sk_vsrc =
+-    "void main(float3 aPos, float3 aNrm, float2 aUv, float3 aW, float4 aM, uniform float4 uM[256], uniform float4 uX, uniform float4 uY, uniform float4 uZ, uniform float4 uW,\n"
+-    " uniform float4 uL, uniform float4 uLc, uniform float4 uA, uniform float4 uK, uniform float4 uS, uniform float4 uF, uniform float4 uE, uniform float4 uUv,\n"
+-    " float4 out gl_Position : POSITION, float3 out vStq : TEXCOORD0, float4 out vCol : COLOR, float out vFog : TEXCOORD1) {\n"
+-    " int a = (int)aM.x * 4, b = (int)aM.y * 4, c = (int)aM.z * 4;\n"
+-    " float3 n = aW.x * (uM[a].xyz * aNrm.x + uM[a + 1].xyz * aNrm.y + uM[a + 2].xyz * aNrm.z);\n"
+-    " float3 t = aW.x * (uM[a].xyz * aPos.x + uM[a + 1].xyz * aPos.y + uM[a + 2].xyz * aPos.z + uM[a + 3].xyz);\n"
+-    " float al = floor(aM.w * 0.5 + 0.01);\n"
+-    "#if SKV\n bool bl = aM.w - al * 2.0 > 0.5;\n"
+-    " float3 n2 = n + aW.y * (uM[b].xyz * aNrm.x + uM[b + 1].xyz * aNrm.y + uM[b + 2].xyz * aNrm.z) + aW.z * (uM[c].xyz * aNrm.x + uM[c + 1].xyz * aNrm.y + uM[c + 2].xyz * aNrm.z);\n"
+-    " float3 t2 = t + aW.y * (uM[b].xyz * aPos.x + uM[b + 1].xyz * aPos.y + uM[b + 2].xyz * aPos.z + uM[b + 3].xyz) + aW.z * (uM[c].xyz * aPos.x + uM[c + 1].xyz * aPos.y + uM[c + 2].xyz * aPos.z + uM[c + 3].xyz);\n"
+-    " n = bl ? n2 : n; t = bl ? t2 : t;\n"
+-    "#else\n if (aM.w - al * 2.0 > 0.5) { n += aW.y * (uM[b].xyz * aNrm.x + uM[b + 1].xyz * aNrm.y + uM[b + 2].xyz * aNrm.z) + aW.z * (uM[c].xyz * aNrm.x + uM[c + 1].xyz * aNrm.y + uM[c + 2].xyz * aNrm.z);\n"
+-    "  t += aW.y * (uM[b].xyz * aPos.x + uM[b + 1].xyz * aPos.y + uM[b + 2].xyz * aPos.z + uM[b + 3].xyz) + aW.z * (uM[c].xyz * aPos.x + uM[c + 1].xyz * aPos.y + uM[c + 2].xyz * aPos.z + uM[c + 3].xyz); }\n#endif\n"
+-    " float4 q = float4(t, 1); gl_Position = float4(dot(q, uX), dot(q, uY), dot(q, uZ), dot(q, uW));\n"
+-    "#if !SKV\n float4 l = float4(1, 1, 1, 1); if (uL.w < 0.5) l.xyz = uLc.xyz * max(dot(uL.xyz, n), 0.0); else if (uL.w > 1.5) l = float4(aNrm, al * (1.0 / 127.0));\n"
+-    "#elif LM == 0\n float4 l = float4(uLc.xyz * max(dot(uL.xyz, n), 0.0), 1);\n#elif LM == 2\n float4 l = float4(aNrm, al * (1.0 / 127.0));\n#else\n float4 l = float4(1, 1, 1, 1);\n#endif\n"
+-    " vCol = floor(min(uK * l + uA, 1.0) * uS + 0.002) * (1.0 / 128.0);\n"
+-    " vFog = floor(clamp(uF.x + uF.y / length(t), uF.z, uF.w)) * (1.0 / 255.0);\n"
+-    "#if !SKV\n float2 uv = aUv; if (uUv.z > 0.5) uv = n.xy * uE.xy + uE.zw;\n#elif ENV\n float2 uv = n.xy * uE.xy + uE.zw;\n#else\n float2 uv = aUv;\n#endif\n"
+-    " vStq = float3(uv + uUv.xy, 1); }\n";
++    "in vec3 aPos;\nin vec3 aNrm;\nin vec2 aUv;\nin vec3 aW;\nin vec4 aM;\nuniform vec4 uM[256];\nuniform vec4 uX;\nuniform vec4 uY;\nuniform vec4 uZ;\nuniform vec4 uW;\nuniform vec4 uL;\nuniform vec4 uLc;\nuniform vec4 uA;\nuniform vec4 uK;\nuniform vec4 uS;\nuniform vec4 uF;\nuniform vec4 uE;\nuniform vec4 uUv;\nout vec3 vStq;\nout vec4 vCol;\nout float vFog;\n\nvoid main() {\nint a = int(aM.x) * 4, b = int(aM.y) * 4, c = int(aM.z) * 4;\n vec3 n = aW.x * (uM[a].xyz * aNrm.x + uM[a + 1].xyz * aNrm.y + uM[a + 2].xyz * aNrm.z);\n vec3 t = aW.x * (uM[a].xyz * aPos.x + uM[a + 1].xyz * aPos.y + uM[a + 2].xyz * aPos.z + uM[a + 3].xyz);\n float al = floor(aM.w * 0.5 + 0.01);\n#if SKV\n bool bl = aM.w - al * 2.0 > 0.5;\n vec3 n2 = n + aW.y * (uM[b].xyz * aNrm.x + uM[b + 1].xyz * aNrm.y + uM[b + 2].xyz * aNrm.z) + aW.z * (uM[c].xyz * aNrm.x + uM[c + 1].xyz * aNrm.y + uM[c + 2].xyz * aNrm.z);\n vec3 t2 = t + aW.y * (uM[b].xyz * aPos.x + uM[b + 1].xyz * aPos.y + uM[b + 2].xyz * aPos.z + uM[b + 3].xyz) + aW.z * (uM[c].xyz * aPos.x + uM[c + 1].xyz * aPos.y + uM[c + 2].xyz * aPos.z + uM[c + 3].xyz);\n n = bl ? n2 : n; t = bl ? t2 : t;\n#else\n if (aM.w - al * 2.0 > 0.5) { n += aW.y * (uM[b].xyz * aNrm.x + uM[b + 1].xyz * aNrm.y + uM[b + 2].xyz * aNrm.z) + aW.z * (uM[c].xyz * aNrm.x + uM[c + 1].xyz * aNrm.y + uM[c + 2].xyz * aNrm.z);\n  t += aW.y * (uM[b].xyz * aPos.x + uM[b + 1].xyz * aPos.y + uM[b + 2].xyz * aPos.z + uM[b + 3].xyz) + aW.z * (uM[c].xyz * aPos.x + uM[c + 1].xyz * aPos.y + uM[c + 2].xyz * aPos.z + uM[c + 3].xyz); }\n#endif\n vec4 q = vec4(t, 1); gl_Position = vec4(dot(q, uX), dot(q, uY), dot(q, uZ), dot(q, uW));\n#if !SKV\n vec4 l = vec4(1, 1, 1, 1); if (uL.w < 0.5) l.xyz = uLc.xyz * max(dot(uL.xyz, n), 0.0); else if (uL.w > 1.5) l = vec4(aNrm, al * (1.0 / 127.0));\n#elif LM == 0\n vec4 l = vec4(uLc.xyz * max(dot(uL.xyz, n), 0.0), 1);\n#elif LM == 2\n vec4 l = vec4(aNrm, al * (1.0 / 127.0));\n#else\n vec4 l = vec4(1, 1, 1, 1);\n#endif\n vCol = floor(min(uK * l + uA, 1.0) * uS + 0.002) * (1.0 / 128.0);\n vFog = floor(clamp(uF.x + uF.y / length(t), uF.z, uF.w)) * (1.0 / 255.0);\n#if !SKV\n vec2 uv = aUv; if (uUv.z > 0.5) uv = n.xy * uE.xy + uE.zw;\n#elif ENV\n vec2 uv = n.xy * uE.xy + uE.zw;\n#else\n vec2 uv = aUv;\n#endif\n vStq = vec3(uv + uUv.xy, 1); \ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n}\n";
+ static GLuint vsh, gm_vsh, sk_vsh[6]; static struct { GLuint p; GLint xf, fog, ref, tex, gm[14]; } progs[2560];
+ /* compiled shaders, kept on the card in shaders.bin (hash, length, data, ...). Compiling one takes long enough to see (SHC line in the log), and every
+    area needs new ones when it starts. The file is read whole at the start and new shaders are added at the end. The hash is of the source, so a changed
+@@ -79,78 +42,14 @@ static GLuint vsh, gm_vsh, sk_vsh[6]; static struct { GLuint p; GLint xf, fog, r
+ u32 st_h[4], st_max, st_n; extern volatile u32 st_tick, st_bot;      /* host.c: us, longest tick since the last picture */
+ static u32 gfx_shown; static void st_pic(void); static u64 st_swap, st_log; volatile u32 st_walk;      /* us since the last picture: in the swap, printing our own log lines, the walker's longest chain */
+ static struct { int on; u8 *d; u32 n, comp, hit; u64 us, tus, tup; u32 tn, tslow; } shc = {-1};
+-#define SHC_F "ux0:data/shinobi/shaders.bin"
+-static void shc_load(void) { shc.on = !cfg("NOSHC"); if (!shc.on) return; FILE *f = fopen(SHC_F, "rb"); if (!f) return;
+-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); if (n > 0 && n < 8 << 20 && (shc.d = malloc(n)) && fread(shc.d, 1, n, f) == (size_t)n) shc.n = n; fclose(f);
+-    u32 p = 0; while (p + 12 <= shc.n) { u32 l; memcpy(&l, shc.d + p + 8, 4); if (l > shc.n - p - 12) break; p += 12 + l; }
+-    if (p != shc.n) { shc.n = 0; f = fopen(SHC_F, "wb"); if (f) fclose(f); } }      /* cut short by a power loss: start over */
+-static u64 shc_key(GLenum type, const char *s) { u64 h = 14695981039346656037ull ^ type; for (; *s; s++) h = (h ^ (u8)*s) * 1099511628211ull; return h; }
+-static int shc_get(GLuint h, u64 key) { for (u32 p = 0; p + 12 <= shc.n; ) { u64 k; u32 l; memcpy(&k, shc.d + p, 8); memcpy(&l, shc.d + p + 8, 4);
+-        if (k == key) { u8 *b = memalign(16, l); if (!b) return 0; memcpy(b, shc.d + p + 12, l); glShaderBinary(1, &h, 0, b, l); free(b); return 1; } p += 12 + l; } return 0; }
+-static void shc_put(GLuint h, u64 key) { GLsizei n = 0; vglGetShaderBinary(h, 0, &n, 0); if (n <= 0 || n > 1 << 20) return; u8 *b = memalign(16, n); if (!b) return; vglGetShaderBinary(h, n, &n, b);
+-    FILE *f = fopen(SHC_F, "ab"); if (f) { u32 l = n; fwrite(&key, 8, 1, f); fwrite(&l, 4, 1, f); fwrite(b, 1, n, f); fclose(f); } free(b); }
+-/* what a long swap waits for: vitaGL hands the picture to the display queue (timed here, mk.sh --wrap), then waits for its clean-up thread.
+-   st_watch looks every 10 ms. 60 ms into a hand-over it notes how far the GPU is (vitaGL's end-of-scene fence), then when the GPU and the display queue move again */
+-extern SceGxmNotification query_fence;
+-static volatile u64 st_q0; static u64 st_q; static volatile u32 st_cb; static struct { u32 gpu, want, cb, vc, tg, tc, vc1; int on; } sw;      /* tg, tc: ms into the hand-over when the GPU / the display queue moved */
+-static void st_shown(void *fb) { (void)fb; st_cb++; }
+-int __real_sceGxmDisplayQueueAddEntry(SceGxmSyncObject *o, SceGxmSyncObject *n, const void *d);
+-int __wrap_sceGxmDisplayQueueAddEntry(SceGxmSyncObject *o, SceGxmSyncObject *n, const void *d) {
+-    u64 t = now_us(); st_q0 = t; int r = __real_sceGxmDisplayQueueAddEntry(o, n, d); st_q0 = 0; st_q = now_us() - t; return r; }
+-static volatile int st_inswap; static u32 st_eh[4]; static u64 st_e;       /* ending the scene, the longest since the last picture */
+-/* freeze watchdog: every 10 ms st_watch checks how long the last picture has been up. From 100 ms on it takes a snapshot every 50 ms.
+-   Per thread: running, ready or waiting (kernel wait type + object), which core, and how much it ran since the last look.
+-   Also the GXM call the GS thread is in (mk.sh --wrap), the queue record it is on, the GPU's scene fence, queues, screen refreshes and clocks.
+-   st_pic prints them if the picture was up over 300 ms. The watchdog runs above all our threads, so if it was held up too, the whole system stopped. */
+-static const char *volatile st_in; static volatile u64 st_last; static volatile u32 st_gap; extern SceUID gc_thread;
+-#define ST_NS 12
+-typedef struct { u32 ms, rn, rt, fence, want, cb, vc, infl, vup, wb, q[5]; const char *in; int nt, arm, gpu, bus; struct { u8 st; s8 cpu; u32 wt, id, run; } t[9]; } StSnap;
+-static u64 st_idle[ST_NS][4]; /* each core's idle time so far, us, whole system */ static SceUID gs_tid; static StSnap st_s[ST_NS]; static volatile int st_nsnap; static u64 st_run[9];
+-#define STW(r, fn, par, arg) r __real_##fn par; r __wrap_##fn par { const int gs_ = sceKernelGetThreadId() == gs_tid; if (gs_) st_in = #fn; r v_ = __real_##fn arg; if (gs_) st_in = 0; return v_; }
+-/* stuck scene end: once or twice an hour the GS thread sleeps ~490 ms in sceGxmEndScene on a system event, though the GPU has finished all its work.
+-   The cause is not known. If it is a missed wake-up, any finished GPU job should end it, so after 30 ms the watchdog gives the GPU a 4x4 fill of an
+-   unused buffer, and again every 30 ms. Off: the fill gets stuck too. NUDGE.txt 1 = on. FRZTEST's fake hold gets it too. */
+-static volatile u64 st_es; static u32 *nud_px; static int nud_on; static struct { int n, r[8]; u32 at[8], took[8], done[8]; SceKernelEventFlagInfo ev; SceUID id; u32 wt, st; int er; } nud;
+-static void st_nudge(u64 t0) { u64 t = now_us(); int n = nud.n; if (!nud_on || t < t0 + 30000 + 30000ull * n || n >= 8 || (s32)(*query_fence.address + 1 - query_fence.value) < 0) return;
+-    if (!n) { SceKernelThreadInfo ti; memset(&ti, 0, sizeof ti); ti.size = sizeof ti; if (sceKernelGetThreadInfo(gs_tid, &ti) >= 0) { nud.wt = ti.waitType; nud.id = ti.waitId; nud.st = ti.status; }
+-        memset(&nud.ev, 0, sizeof nud.ev); nud.ev.size = sizeof nud.ev; nud.er = sceKernelGetEventFlagInfo(nud.id, &nud.ev); }
+-    static u32 seq; volatile unsigned int *reg = sceGxmGetNotificationRegion() + 500; SceGxmNotification nt = {reg, ++seq};
+-    nud.r[n] = sceGxmTransferFill(0, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, nud_px, 0, 0, 4, 4, 64, 0, 0, &nt); nud.at[n] = t - t0; nud.took[n] = now_us() - t;
+-    u64 w = now_us(); while (*reg != seq && now_us() < w + 5000) sceKernelDelayThread(200); nud.done[n] = *reg == seq ? now_us() - w : ~0u; nud.n = n + 1; }
+-static void nud_log(u64 t) { int n = nud.n; printf("-- NUDGE frame %u: scene end stuck, over after %.1f ms; GS thread status %x wait %x %x; event flag %x '%.31s' attr %x pattern %x waiting %d\n", frames, t / 1e3, nud.st, nud.wt, nud.id, nud.er, nud.ev.name, nud.ev.attr, nud.ev.currentPattern, nud.ev.numWaitThreads);
+-    for (int i = 0; i < n && i < 8; i++) printf("-- NUDGE  %d: at %.1f ms, result %x, call took %.2f ms, GPU did it after %.2f ms\n", i + 1, nud.at[i] / 1e3, nud.r[i], nud.took[i] / 1e3, nud.done[i] == ~0u ? -1.0 : nud.done[i] / 1e3); nud.n = 0; }
+-int __real_sceGxmEndScene(SceGxmContext *c, const SceGxmNotification *v, const SceGxmNotification *f);
+-int __wrap_sceGxmEndScene(SceGxmContext *c, const SceGxmNotification *v, const SceGxmNotification *f) { u64 t = now_us(); st_in = "sceGxmEndScene"; st_es = t; int r = __real_sceGxmEndScene(c, v, f); st_es = 0; st_in = 0; t = now_us() - t; if (nud.n) nud_log(t); if (t > st_e) st_e = t; st_eh[t < 1000 ? 0 : t < 5000 ? 1 : t < 20000 ? 2 : 3]++;
+-    if (t > 100000) printf("-- LONG SCENE END frame %u: %.0f ms, result %x, %s the swap\n", frames, t / 1e3, r, st_inswap ? "in" : "outside"); return r; }
+-STW(int, sceGxmBeginScene, (SceGxmContext *c, unsigned int fl, const SceGxmRenderTarget *rt, const SceGxmValidRegion *vr, SceGxmSyncObject *vs, SceGxmSyncObject *fs, const SceGxmColorSurface *cs, const SceGxmDepthStencilSurface *ds), (c, fl, rt, vr, vs, fs, cs, ds))
+-STW(int, sceGxmNotificationWait, (const SceGxmNotification *n), (n))
+-STW(int, sceGxmMapMemory, (void *b, SceSize n, SceGxmMemoryAttribFlags a), (b, n, a))
+-STW(int, sceGxmTransferFinish, (void), ())
+-void __real_sceGxmFinish(SceGxmContext *c); void __wrap_sceGxmFinish(SceGxmContext *c) { st_in = "sceGxmFinish"; __real_sceGxmFinish(c); st_in = 0; }
+-/* (draws: only the GS thread draws; two stores a call) */
+-int __real_sceGxmDraw(SceGxmContext *c, SceGxmPrimitiveType p, SceGxmIndexFormat f, const void *d, unsigned int n);
+-int __wrap_sceGxmDraw(SceGxmContext *c, SceGxmPrimitiveType p, SceGxmIndexFormat f, const void *d, unsigned int n) { st_in = "sceGxmDraw"; int r = __real_sceGxmDraw(c, p, f, d, n); st_in = 0; return r; }
+-static void st_snap(u32 ms) { int n = st_nsnap; if (n >= ST_NS) return; { SceKernelSystemInfo si; memset(&si, 0, sizeof si); si.size = sizeof si; int ok = sceKernelGetSystemInfo(&si) >= 0; for (int i = 0; i < 4; i++) st_idle[n][i] = ok ? *(u64 *)&si.cpuInfo[i].idleClock : 0; } StSnap *s = &st_s[n]; s->ms = ms; s->in = st_in; s->rn = st_rn; s->rt = st_rtype; s->fence = *query_fence.address; s->want = query_fence.value; s->cb = st_cb; s->vc = sceDisplayGetVcount();
+-    s->infl = inflight; s->vup = vu_pending; s->wb = walk_busy; { Ring *r[5] = {&qw, QV[0], QV[1], QG[0], QG[1]}; for (int i = 0; i < 5; i++) s->q[i] = r[i]->head - r[i]->tail; }
+-    s->arm = scePowerGetArmClockFrequency(); s->gpu = scePowerGetGpuClockFrequency(); s->bus = scePowerGetBusClockFrequency(); s->nt = thr_n;
+-    for (int k = 0; k <= thr_n && k < 9; k++) { SceKernelThreadInfo ti; memset(&ti, 0, sizeof ti); ti.size = sizeof ti; s->t[k].st = 0; if (sceKernelGetThreadInfo(k < thr_n ? thr_id[k] : gc_thread, &ti) < 0) continue;
+-        s->t[k].st = ti.status; s->t[k].cpu = ti.currentCpuId < 0 ? ti.lastExecutedCpuId : ti.currentCpuId; s->t[k].wt = ti.waitType; s->t[k].id = ti.waitId; s->t[k].run = n ? (u32)(ti.runClocks - st_run[k]) : 0; st_run[k] = ti.runClocks; }
+-    __sync_synchronize(); st_nsnap = n + 1; }
+-static void st_freeze(u32 d) { int n = st_nsnap; printf("-- FREEZE frame %u, picture %u: up %.0f ms; watchdog itself not run for at most %u ms\n", frames, gfx_shown, d / 1e3, st_gap / 1000);
+-    for (int i = 1; i < n; i++) printf("-- FRZ cores idle, ms, %u to %u ms: %.1f %.1f %.1f %.1f\n", st_s[i - 1].ms, st_s[i].ms, (st_idle[i][0] - st_idle[i - 1][0]) / 1e3, (st_idle[i][1] - st_idle[i - 1][1]) / 1e3, (st_idle[i][2] - st_idle[i - 1][2]) / 1e3, (st_idle[i][3] - st_idle[i - 1][3]) / 1e3);
+-    for (int i = 0; i < n; i++) { StSnap *s = &st_s[i]; printf("-- FRZ %u ms: in %s, record type %u no %u; GPU scene %u of %u; shown %u, refresh %u; pictures under way %u, VU chains %u, walker busy %u; queues %u | %u %u | %u %u; MHz %d %d %d\n", s->ms, s->in ? s->in : "no GXM call", s->rt, s->rn, s->fence, s->want, s->cb, s->vc,
+-            s->infl, s->vup, s->wb, s->q[0], s->q[1], s->q[2], s->q[3], s->q[4], s->arm, s->gpu, s->bus);
+-        char b[600]; int o = 0; for (int k = 0; k <= s->nt && k < 9; k++) o += snprintf(b + o, sizeof b - o, " %s %s cpu%d %.1fms", k < s->nt ? thr_nm[k] : "gc", s->t[k].st & 1 ? "RUN" : s->t[k].st & 2 ? "READY" : s->t[k].st & 8 ? "wait" : "?", s->t[k].cpu, s->t[k].run / 1e3), o += s->t[k].st & 8 ? snprintf(b + o, sizeof b - o, " (%x %x);", s->t[k].wt, s->t[k].id) : snprintf(b + o, sizeof b - o, ";");
+-        printf("-- FRZ  %s\n", b); } }
+-/* PTICK (0 = off): tell the system once a second that it is in use. The ~500 ms freeze did not show up in an hour of play with this on. Only for
+-   10 minutes after the last pad input (pad_us, host.c scePadRead), so a Vita left on the pause screen still goes to sleep by itself */
++#define SHC_F "sdmc:/switch/Hotsuma-NX/shaders.bin"
++static void shc_load(void) { shc.on=0; }
++static u64 shc_key(GLenum t,const char *s){u64 h=14695981039346656037ull^t;for(;*s;s++)h=(h^(u8)*s)*1099511628211ull;return h;}
++static int shc_get(GLuint h,u64 k){return 0;}
++static void shc_put(GLuint h,u64 k){}
+ static volatile u64 pad_us;
+-static int st_watch(SceSize n, void *a) { u64 cur = 0, wk = now_us(), pt = 0; const int ptick = !(cfg("PTICK") && !atoi(cfg("PTICK"))); int pr = -1; for (;;) { sceKernelDelayThread(10000);
+-    if (ptick && now_us() - pt > 1000000 && now_us() - pad_us < 600000000ull) { int x = sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT); pt = now_us(); if (x != pr) printf("-- PTICK: %x\n", pr = x); }
+-    { u64 t = now_us(), l = st_last; if (t - wk > st_gap) st_gap = t - wk; wk = t; if (l && gfx_shown > 60 && t > l + 100000 && (t - l) / 1000 >= 100 + 50 * (u32)st_nsnap) st_snap((t - l) / 1000); } { u64 e = st_es; if (e) st_nudge(e); } u64 q = st_q0; if (!q) continue; u32 ms = (now_us() - q) / 1000; if (ms < 60 || ms > 60000) continue;
+-    u32 g = *query_fence.address, c = st_cb;
+-    if (cur != q) { cur = q; sw.gpu = g; sw.want = query_fence.value; sw.cb = c; sw.vc = sceDisplayGetVcount(); sw.tg = sw.tc = 0; sw.on = 1; }
+-    if (!sw.tg && g != sw.gpu) sw.tg = ms; if (!sw.tc && c != sw.cb) sw.tc = ms; sw.vc1 = sceDisplayGetVcount(); } return 0; }
++static u32 st_eh[4]; static u64 st_q,st_e;
++static void st_freeze(u32 d) {printf("-- long source frame: %u us\n",d);}
+ /* who made a picture late (up for more than one refresh). A long tick counts for the game core. Without one, it is the VU / walker if the GS thread stood
+    waiting for work, otherwise the swap (GPU, display) or the GS thread's own drawing. Printed every 1200 pictures and with the last one. */
+ static struct { u32 n, late, game, bot, vu, swap, gs; double tick, wait, sw; } st_who;
+@@ -160,19 +59,17 @@ static void st_late(u32 d, u32 tk, u32 bt, u32 wait) { st_who.n++; if (d > 25000
+             st_who.late, st_who.n, st_who.game, st_who.vu, st_who.swap, st_who.gs, st_who.bot, st_who.tick / l, st_who.wait / l, st_who.sw / l); memset(&st_who, 0, sizeof st_who);
+         printf("-- SCENE ENDS: under 1 ms %u, 1-5 ms %u, 5-20 ms %u, longer %u\n", st_eh[0], st_eh[1], st_eh[2], st_eh[3]); memset(st_eh, 0, sizeof st_eh); } }
+ static void st_pic(void) { static u64 last; static u64 us, tus; u64 t = now_us(); u32 d = last ? t - last : 0, tk = st_tick, bt = st_bot; last = t; st_tick = st_bot = 0;
+-    if (d > 300000) st_freeze(d); st_last = now_us(); gs_tid = sceKernelGetThreadId(); st_nsnap = 0; st_gap = 0;
++    if (d > 300000) st_freeze(d);
+     st_n++; if (d > st_max) st_max = d; if (d > 25000) st_h[d > 58000 ? 3 : d > 41700 ? 2 : 1]++; else st_h[0]++;
+     static u64 wl; const u64 w = w_get[1]; if (gfx_shown > 60) st_late(d, tk, bt, w >= wl ? w - wl : w); u64 a = shc.us, b = shc.tus + shc.tup; if (d > 60000) printf("-- STUTTER frame %u: picture up %.0f ms (shaders %.0f, textures %.0f; longest game tick %.0f, bot %.0f; swap %.0f, waiting for the VU threads %.0f, log lines %.0f, longest chain walk %.0f)\n", frames, d / 1e3, (a >= us ? a - us : a) / 1e3, (b >= tus ? b - tus : b) / 1e3, tk / 1e3, bt / 1e3, st_swap / 1e3, (w >= wl ? w - wl : w) / 1e3, st_log / 1e3, st_walk / 1e3);
+-    if (sw.on) { printf("-- LONG SWAP at %.1f s: hand-over %.0f ms, clean-up %.0f; at 60 ms the GPU had done scene %u of %u; GPU moved at %u ms, display queue at %u (0: not seen); screen refreshes meanwhile %u\n", t / 1e6, st_q / 1e3, (st_swap - st_q) / 1e3, sw.gpu, sw.want, sw.tg, sw.tc, sw.vc1 - sw.vc); sw.on = 0; }
+-    else if (st_swap > st_q + 60000) printf("-- LONG SWAP at %.1f s: clean-up %.0f ms, of it ending the scene %.0f\n", t / 1e6, (st_swap - st_q) / 1e3, st_e / 1e3); st_e = 0;
+     wl = w; st_walk = 0; st_log = 0; us = a; tus = b; }
+ static GLuint shader(GLenum type, const char *pre, const char *src) {
+     if (shc.on < 0) shc_load(); u64 t0 = now_us();
+-    char *s = malloc(strlen(pre) + strlen(src) + 1); strcpy(s, pre); strcat(s, src); GLuint h = glCreateShader(type); const GLchar *t = s; GLint n = strlen(s); u64 key = shc_key(type, s);
++    char *s = malloc(strlen(pre) + strlen(src) + 32); strcpy(s, "#version 430 core\n"); strcat(s, pre); strcat(s, src); GLuint h = glCreateShader(type); const GLchar *t = s; GLint n = strlen(s); u64 key = shc_key(type, s);
+     if (shc.on && shc_get(h, key)) { shc.hit++; shc.us += now_us() - t0; free(s); return h; }
+     glShaderSource(h, 1, &t, &n); glCompileShader(h); GLint ok = 0; glGetShaderiv(h, GL_COMPILE_STATUS, &ok);
+     if (!ok) { char log[1024] = {0}; glGetShaderInfoLog(h, sizeof log, 0, log); printf("shader failed: %s\n%s\n", log, pre); }
+-    else if (shc.on) shc_put(h, key);
++    else if (shc.on) shc_put(h, key); if (!ok) nx_exit(1);
+     shc.comp++; shc.us += now_us() - t0; free(s); return h; }
+ static int program(int tme, int tfx, int tcc, int fge, int atst, int gm, int q1) {
+     int k = (tme ? 1 + tfx * 2 + tcc : 0) * 16 + fge * 8 + atst + gm * 160 + q1 * 1280; if (progs[k].p) return k;     /* + 1280: q is 1 at every vertex (no divide a pixel) */     /* k < 9 * 16, + 160 for the converted meshes' vertex shader, + 320..1120 for skinned strips' (gm 2..7: SKV variants) */
+@@ -189,9 +86,9 @@ static int program(int tme, int tfx, int tcc, int fge, int atst, int gm, int q1)
+     if (gm >= 2) { static const char *const un[13] = {"uX", "uY", "uZ", "uW", "uM", "uL", "uLc", "uA", "uK", "uS", "uF", "uE", "uUv"}; for (int i = 0; i < 13; i++) progs[k].gm[i] = glGetUniformLocation(p, un[i]); }
+     return k; }
+ /* ---- textures ---- */
+-typedef struct { u64 key; GLuint t; u32 stamp, hash, lo, hi, used; int w, h; } Tex;
++typedef struct { u64 key; GLuint t; u32 stamp, hash, lo, hi, used, hd_bytes; int w, h; } Tex;
+ #define NTEX 512
+-static Tex tc[NTEX]; static u32 *tbuf; static u32 ntexup;
++static Tex tc[NTEX]; static u32 *tbuf; static u32 ntexup; static size_t hd_total;
+ static u32 span_hash(u32 lo, u32 hi) { u32 h = 2166136261u; for (u32 i = lo; i < hi; i++) h = (h ^ vram[i]) * 16777619u; return h; }
+ static int dirty(u32 lo, u32 hi, u32 stamp) { for (u32 p = lo >> 11; p <= (hi - 1) >> 11 && p < 512; p++) if (pagegen[p] > stamp) return 1; return 0; }
+ /* the movie frame for this picture, taken once at its start (a texture changed after a draw in the same picture waited forever in vitaGL) */
+@@ -226,7 +123,7 @@ static GLuint texture_(u64 t0, int *tw_, int *th_) {
+         glBindTexture(GL_TEXTURE_2D, e->t); gls.tex = e->t;
+         u32 gn = mv_gen; if (e->hash != gn || e->w != tw || e->h != th) { static u32 *mb; if (!mb) mb = calloc(1024 * 1024, 4);     /* whole texture: glTexSubImage2D here hung the GS thread */
+             u64 t0 = now_us(); for (u32 y = 0; y < mv_h; y++) memcpy(mb + y * tw, mv_px + y * mv_w, mv_w * 4);
+-            u64 t1 = now_us(); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, mb); tp_forget(e->t); e->w = tw; e->h = th; e->hash = gn; ntexup++;
++            u64 t1 = now_us(); hd_total-=e->hd_bytes;e->hd_bytes=0; glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, mb); tp_forget(e->t); e->w = tw; e->h = th; e->hash = gn; ntexup++;
+             static u64 tc_, tg_; static u32 nu; tc_ += t1 - t0; tg_ += now_us() - t1; if (++nu % 300 == 0) { printf("-- movie texture: %ux%u, ms: copy %.1f, glTexImage2D %.1f\n", tw, th, tc_ / 300e3, tg_ / 300e3); tc_ = tg_ = 0; } }
+         e->stamp = 0; e->used = frames; return e->t; }     /* stamp 0: once the movie is over, the normal path checks this texture again */
+     if (e && !dirty(lo, hi, e->stamp) && !(clut && dirty(clo, chi, e->stamp))) { e->used = frames; return e->t; }
+@@ -236,7 +133,7 @@ static GLuint texture_(u64 t0, int *tw_, int *th_) {
+     e->hash = h; e->stamp = gen_now; e->used = frames; e->w = tw; e->h = th; ntexup++;
+     if (!tbuf) tbuf = malloc(1024 * 1024 * 4);
+     loadclut(t0 | 1ull << 61); static int tf = -1; if (tf < 0) tf = !cfg("NOTEXF"); u64 u0 = now_us(); if (!tf || !tex_fast(t0, tw, th, tbuf)) tex_slow(t0, tw, th, tbuf), shc.tslow++; u64 u1 = now_us(); shc.tus += u1 - u0; shc.tn++;
+-    if (!nogl) { glBindTexture(GL_TEXTURE_2D, e->t); gls.tex = e->t; glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, tbuf); tp_forget(e->t); shc.tup += now_us() - u1; }
++    if (!nogl) { glBindTexture(GL_TEXTURE_2D, e->t); gls.tex = e->t; int rw, rh; unsigned char *hd = nx_texture_mod(tbuf, tw, th, &rw, &rh); hd_total-=e->hd_bytes;e->hd_bytes=0; if (hd && hd_total+(size_t)rw*rh*4 > 128u*1024u*1024u) {free(hd);hd=NULL;rw=tw;rh=th;} if(hd){e->hd_bytes=(u32)rw*rh*4;hd_total+=e->hd_bytes;} glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, rw, rh, 0, GL_RGBA, GL_UNSIGNED_BYTE, hd ? hd : (const void*)tbuf); free(hd); tp_forget(e->t); shc.tup += now_us() - u1; }
+     return e->t; }
+ /* ---- state and batches ---- */
+ static int ox, oy; static u32 nflush, ndraw, ngm;
+@@ -268,7 +165,7 @@ static int draw_state(int gm) {
+     if (tme) { int tw, th; GLuint t = texture(s->tex0, &tw, &th);
+         static int tiny = -1; static GLuint t1; if (tiny < 0) tiny = cfg("TEXTINY") != 0;     /* TEST ONLY (picture wrong): every draw samples one 8x8 texture, the ceiling for texture memory work */
+         if (tiny) { if (!t1) { static u32 w8[64]; memset(w8, 0xff, sizeof w8); glGenTextures(1, &t1); glBindTexture(GL_TEXTURE_2D, t1); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, w8); } t = t1; }
+-        if (!gls.ok || gls.tex != t) glBindTexture(GL_TEXTURE_2D, t), gls.tex = t; int lin = BITS(s->tex1, 5, 1) || (movtex.on && BITS(s->tex0, 0, 14) == movtex.tbp);     /* movies: smooth (zoomed ~1.6x here; the PS2 showed them 1:1, point-sampled) */
++        if (!gls.ok || gls.tex != t) glBindTexture(GL_TEXTURE_2D, t), gls.tex = t; static int filter = -1; if (filter < 0) { const char *f = cfg("NXFILTER"); filter = f ? atoi(f) : 0; } int movie = movtex.on && BITS(s->tex0, 0, 14) == movtex.tbp; int lin = movie || (filter == 1 ? 1 : filter == 2 ? 0 : BITS(s->tex1, 5, 1));     /* movies: smooth (zoomed ~1.6x here; the PS2 showed them 1:1, point-sampled) */
+         u32 tp = 8 | lin | (BITS(s->clamp, 0, 2) == 0) << 1 | (BITS(s->clamp, 2, 2) == 0) << 2;
+         if (!gls_on || tpc[t & 255].t != t || tpc[t & 255].p != tp) { tpc[t & 255].t = t; tpc[t & 255].p = tp;
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, lin ? GL_LINEAR : GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, lin ? GL_LINEAR : GL_NEAREST);
+@@ -297,22 +194,21 @@ static int draw_state(int gm) {
+    added to the picture once. Scene 1 (world) stores its depth. The 480x272 target gets that depth (one texel of four, point) and black, and the mist draws
+    there with its usual state. Scene 2 reloads colour + depth and adds the target (bilinear). Store/load are on only for pictures with mist, so the first
+    one after a pause is drawn at full size. */
+-extern SceGxmDepthStencilSurface gxm_depth_stencil_surface;      /* vitaGL's, the display's */
+ static struct { int on, want, stored, done, drew; GLuint fb, tex, depth, pz, pa; u32 pics, late, more; } hm;
+ static void vp_game(void); static int gput_on(void);
+ static GLuint hm_prog(const char *fs) {
+-    static const char *vs = "void main(float2 aPos, float4 out gl_Position : POSITION, float2 out vUv : TEXCOORD0, uniform float4 uU) { gl_Position = float4(aPos, 0, 1); vUv = aPos * uU.xy + uU.zw; }\n";
++    static const char *vs = "in vec2 aPos;\nout vec2 vUv;\nuniform vec4 uU;\nvoid main() {\ngl_Position = vec4(aPos, 0, 1); vUv = aPos * uU.xy + uU.zw; \ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n}\n";
+     GLuint p = glCreateProgram(); glAttachShader(p, shader(GL_CG_VERTEX_SHADER_EXT, "", vs)); glAttachShader(p, shader(GL_CG_FRAGMENT_SHADER_EXT, "", fs)); glBindAttribLocation(p, 0, "aPos"); glLinkProgram(p); return p; }
+-static void hm_store(int on) { sceGxmDepthStencilSurfaceSetForceStoreMode(&gxm_depth_stencil_surface, on ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED); }
+-static void hm_load(int on) { sceGxmDepthStencilSurfaceSetForceLoadMode(&gxm_depth_stencil_surface, on ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED); }
++static void hm_store(int on) {}
++static void hm_load(int on) {}
+ static void hm_init(void) { gls_forget();
+-    if (!(hm.on = cfg("HMIST") != 0)) return;
++    hm.on = 0; return; /* full-resolution mist only until depth copy is ported */
+     glGenTextures(1, &hm.tex); glBindTexture(GL_TEXTURE_2D, hm.tex); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 480, 272, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+     glGenFramebuffers(1, &hm.fb); glBindFramebuffer(GL_FRAMEBUFFER, hm.fb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hm.tex, 0); GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER); glBindFramebuffer(GL_FRAMEBUFFER, 0);
+-    glGenTextures(1, &hm.depth); glBindTexture(GL_TEXTURE_2D, hm.depth); vglTexImageDepthBuffer(GL_TEXTURE_2D); hm_store(0);
+-    hm.pz = hm_prog("void main(float2 vUv : TEXCOORD0, uniform sampler2D uTex, float4 out c : COLOR, float out d : DEPTH) { c = float4(0, 0, 0, 0); d = tex2D<float>(uTex, vUv); }\n");
+-    hm.pa = hm_prog("float4 main(float2 vUv : TEXCOORD0, uniform sampler2D uTex) : COLOR { return tex2D(uTex, vUv); }\n");
++    glGenTextures(1, &hm.depth); glBindTexture(GL_TEXTURE_2D, hm.depth); glTexImage2D(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT24,960,544,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,0); hm_store(0);
++    hm.pz = hm_prog("in vec2 vUv;\nuniform sampler2D uTex;\nout vec4 nxFrag;\nvoid main() {\nnxFrag = vec4(0, 0, 0, 0); gl_FragDepth = texture(uTex, vUv).r; }\n");
++    hm.pa = hm_prog("in vec2 vUv;\nuniform sampler2D uTex;\nout vec4 nxFrag;\nvoid main() {\nnxFrag = texture(uTex, vUv); return; }\n");
+     if (st != GL_FRAMEBUFFER_COMPLETE) hm.on = 0; printf("-- HMIST: half-size mist %s (framebuffer %x)\n", hm.on ? "on" : "FAILED", st); }
+ static void hm_quad(GLuint p, GLuint tex, float ky, float dx, float dy) { gls_forget();
+     static const float q[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+@@ -351,11 +247,11 @@ enum { MGX = 960 / MMG + 1, MGY = 544 / MMG + 1, MTS = 64 / MMG };      /* grid
+ typedef struct { float x, y, z, u, v; } MV;
+ static struct { int on; GLuint p, tex[4]; int ti; GLint xf, col; GLuint src; u32 hash; int ok; float rgb[3], top; u8 a[66][72]; u32 ref, pics, bad; } mm = {-1};      /* a: the texture's alpha with a clear border */
+ static int mm_init(void) {
+-    const char *v = cfg("MM"); mm.on = v ? atoi(v) != 0 : 1; if (!mm.on || cfg("HMIST")) return mm.on = 0; mm.top = 25000;
+-    mm.p = glCreateProgram(); glAttachShader(mm.p, shader(GL_CG_VERTEX_SHADER_EXT, "", "void main(float3 aPos, float2 aUv, uniform float4 uXf, float4 out gl_Position : POSITION, float2 out vUv : TEXCOORD0) { gl_Position = float4(aPos.x * uXf.x + uXf.z, aPos.y * uXf.y + uXf.w, aPos.z, 1); vUv = aUv; }\n"));
+-    glAttachShader(mm.p, shader(GL_CG_FRAGMENT_SHADER_EXT, "", "half4 main(float2 vUv : TEXCOORD0, uniform sampler2D uTex, uniform half4 uCol) : COLOR { return uCol * tex2D<half4>(uTex, vUv).a; }\n"));
++    const char *v = cfg("MM"); mm.on = v ? atoi(v) != 0 : 1; if (!mm.on || cfg("HMIST") || cfg("NXFULLMIST") || cfg("NXHDTEX")) return mm.on = 0; mm.top = 25000;
++    mm.p = glCreateProgram(); glAttachShader(mm.p, shader(GL_CG_VERTEX_SHADER_EXT, "", "in vec3 aPos;\nin vec2 aUv;\nuniform vec4 uXf;\nout vec2 vUv;\nvoid main() {\ngl_Position = vec4(aPos.x * uXf.x + uXf.z, aPos.y * uXf.y + uXf.w, aPos.z, 1); vUv = aUv; \ngl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n}\n"));
++    glAttachShader(mm.p, shader(GL_CG_FRAGMENT_SHADER_EXT, "", "in vec2 vUv;\nuniform sampler2D uTex;\nuniform vec4 uCol;\nout vec4 nxFrag;\nvoid main() {\nnxFrag = uCol * texture(uTex, vUv).r; return; }\n"));
+     glBindAttribLocation(mm.p, 0, "aPos"); glBindAttribLocation(mm.p, 1, "aUv"); glLinkProgram(mm.p); mm.xf = glGetUniformLocation(mm.p, "uXf"); mm.col = glGetUniformLocation(mm.p, "uCol");
+-    glGenTextures(4, mm.tex); for (int i = 0; i < 4; i++) { glBindTexture(GL_TEXTURE_2D, mm.tex[i]); glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, 1024, 512, 0, GL_ALPHA, GL_UNSIGNED_BYTE, 0); tp_forget(mm.tex[i]);
++    glGenTextures(4, mm.tex); for (int i = 0; i < 4; i++) { glBindTexture(GL_TEXTURE_2D, mm.tex[i]); glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 1024, 512, 0, GL_RED, GL_UNSIGNED_BYTE, 0); tp_forget(mm.tex[i]);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
+     gls_forget(); printf("-- MM: merged mist\n"); return 1; }
+ /* ok = the texture's colour is constant */
+@@ -403,10 +299,10 @@ static int mm_draw(void) {
+         r->x0 = x0; r->x1 = x1; r->y0 = y0; r->y1 = y1; r->z = v->z; r->a = c0 >> 24; r->du = (U[1] - U[0]) * 64 / (x1 - x0); r->u0 = U[0] * 64 + .5f; r->dv = (V[1] - V[0]) * 64 / (y1 - y0); r->v0 = V[0] * 64 + .5f; n++; }
+     mm_tex(); if (!mm.ok) goto no; if (!n) return 1;
+     { u64 t0 = now_us(); qsort(q, n, sizeof *q, mm_cmp); static u16 acc[MGS * MGY]; u32 top; static u32 us[4]; u64 t1, t3;
+-      gls_forget(); mm.ti = (mm.ti + 1) & 3; glBindTexture(GL_TEXTURE_2D, mm.tex[mm.ti]); u8 *const px = vglGetTexDataPointer(GL_TEXTURE_2D);      /* 4 textures in turn: the GPU still reads the last ones */
++      gls_forget(); mm.ti = (mm.ti + 1) & 3; glBindTexture(GL_TEXTURE_2D, mm.tex[mm.ti]); static u8 px[1024*512];      /* 4 textures in turn: the GPU still reads the last ones */
+       for (;;) { const u32 k = (u32)(255 * 65536 / mm.top); top = 0; memset(acc, 0, sizeof acc);      /* mm.top = the sum that is 255 in the maps; a brighter picture: again with a new one */
+           for (int i = n - 1; i >= 0; i--) { mm_add(acc, &q[i]); mm_out(px + (i >> 3) * 73 * 1024 + (i & 7) * 128, acc, &q[i], k); }
+-          for (int i = 0; i < MGS * MGY; i++) if (acc[i] > top) top = acc[i]; if (top <= mm.top) break; mm.top = top * 1.2f; } t1 = now_us();
++          for (int i = 0; i < MGS * MGY; i++) if (acc[i] > top) top = acc[i]; if (top <= mm.top) break; mm.top = top * 1.2f; } t1 = now_us(); nx_upload_alpha(px);
+       const float c = mm.top / (128 * 128 * 4), TW = 640.f / 15, TH = 224.f * 64 / 544; static MV *vb; static u16 *ib; enum { NQ = 15 * 9 * MM_MAX }; int nq = 0, mx = 0;
+       if (!vb) { vb = malloc(NQ * 4 * sizeof *vb); ib = malloc(NQ * 6 * 2); for (int i = 0; i < NQ; i++) { static const u8 o[6] = {0, 1, 2, 1, 3, 2}; for (int j = 0; j < 6; j++) ib[i * 6 + j] = i * 4 + o[j]; } }
+       for (int t = 0; t < 15 * 9; t++) { float X0 = t % 15 * TW, X1 = X0 + TW, Y0 = t / 15 * TH, Y1 = Y0 + TH; int c_ = 0;
+@@ -625,13 +521,10 @@ static void vp_game(void) {
+     if (mv_wide()) { int h = 544 * 448 / 316, w = h * 4 / 3; glViewport((960 - w) / 2, 544 + 52 * h / 448 - h, w, h); glScissor(0, 0, 960, 544); return; }     /* letterboxed movie (640x320): its band, rows 52-367 of 448, fills the screen; ~3% cut off left and right (flush_ puts the subtitles over it) */
+     if (cfg("WIDE") && !movtex.on) { glViewport(0, 0, 960, 544); glScissor(0, 0, 960, 544); } else { glViewport(118, 0, 724, 544); glScissor(118, 0, 724, 544); }  if (gput_on() == 2) glScissor(400, 200, 32, 32); }
+ void be_init(void) {
+-    /* RTS.txt n (test): render slots for n scenes a picture (vitaGL's default is 1). 2 made no difference to FPS or to the waits at the scene end. HMIST draws two scenes */
+-    { int n = cfg("RTS") ? atoi(cfg("RTS")) : cfg("HMIST") ? 2 : 1; if (n > 1 && n <= 4) vglSetupDisplayRenderTarget(n); }
+-    /* every swap waits for vitaGL's clean-up thread. By default it has the priority of our drawing threads and can be kept from running. Above them it runs
+-       at once (it only frees memory). This did not cure the ~500 ms freezes (see st_nudge). GCOLD.txt (test): as vitaGL sets it */
+-    if (!cfg("GCOLD")) vglSetupGarbageCollector(0x10000100 - 12, SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
+-    vglInitExtended(0, 960, 544, 8 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE); vgl_on = 1; vglSetDisplayCallback(st_shown); nud_px = vglForceAlloc(4096); nud_on = nud_px && cfg("NUDGE") && atoi(cfg("NUDGE")); { SceUID w = sceKernelCreateThread("stwatch", st_watch, 0x10000100 - 20, 0x8000, 0, 0, 0); if (w > 0) sceKernelStartThread(w, 0, 0); } nogl = cfg("NOGL") != 0; if (nogl) printf("-- NOGL: drawing calls skipped (test)\n"); if (cfg("NOVSYNC")) vglWaitVblankStart(GL_FALSE);      /* NOVSYNC.txt: test only */
+-    vp_game(); glEnable(GL_SCISSOR_TEST); gm_init(); sk_init(); km_init(); hm_init(); glClearColor(0, 0, 0, 1); glClearDepthf(0); if (!is_splashscreen_active) glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); }
++    nx_gl_init(); vgl_on=1; nogl=0;
++    vp_game(); glEnable(GL_SCISSOR_TEST); gm_init(); sk_init(); km_init(); hm_init();
++    glClearColor(0,0,0,1); glClearDepthf(0); glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
++}
+ /* WIDE + a 4:3 movie (the attract demo): the side bars show the same picture zoomed to the full width, blurred and darkened (as video
+    sites fill bars). Blur for free: a 40x28 averaged copy of the frame, stretched with bilinear filtering. */
+ static void mv_panels(void) {
+@@ -661,15 +554,15 @@ static void mv_panels(void) {
+    thread time, so picture rates of these runs mean nothing. GPUT = 2: only a 32x32 corner is filled, so nearly all that is left is vertex work */
+ static int gput_on(void) { static int m = -1; if (m < 0) m = cfg("GPUT") ? atoi(cfg("GPUT")) : 0; return m; }
+ static void gput(void) { if (!gput_on()) return; static u32 h[200], n; static u64 sum, mx; u64 t0 = now_us(); glFinish(); u64 t = now_us() - t0;
+-    static int once; if (frames < 3000) return; if (!once++) printf("-- GPU clock %d MHz, GPUT %d\n", scePowerGetGpuClockFrequency(), gput_on());
++    static int once; if (frames < 3000) return; if (!once++) printf("-- GPU clock %d MHz, GPUT %d\n", 0, gput_on());
+     sum += t; n++; if (t > mx) mx = t; h[t / 250 < 199 ? t / 250 : 199]++;
+     if (n % 120 == 0) { u32 c = 0, p50 = 0, p95 = 0; for (u32 i = 0; i < 200; i++) { c += h[i]; if (!p50 && c * 2 >= n) p50 = i + 1; if (!p95 && c * 20 >= n * 19) p95 = i + 1; }
+         static u64 ls; printf("-- GPU ms a picture: last 120 %.2f; all %u: mean %.2f, median %.2f, 95%% %.2f, max %.2f\n", (sum - ls) / 120e3, n, sum / 1e3 / n, p50 * .25, p95 * .25, mx / 1e3); ls = sum; } }
+ static void be_frame_(void);
+ void be_frame_now(void) { GTBEG(7); be_frame_(); GTEND(7); }
+ static void be_frame_(void) {
+-    if (!vgl_on) return; { static int ft = -1; if (ft < 0) ft = cfg("FRZTEST") ? atoi(cfg("FRZTEST")) : 0; if (ft && gfx_shown == (u32)ft) { ft = 0; st_in = "FRZTEST"; u64 t = now_us(); st_es = t; sceKernelDelayThread(450000); st_es = 0; st_in = 0; if (nud.n) nud_log(now_us() - t); } }      /* FRZTEST.txt n (test): hold picture n for 450 ms, to see the watchdog's lines */
+-    flush(); mv_panels(); gput(); memset(&bst, 0xff, sizeof bst); st_gen = 0; { GTBEG(5); u64 t0 = now_us(); st_inswap = 1; vglSwapBuffers(GL_FALSE); st_inswap = 0; st_swap = now_us() - t0; GTEND(5); } st_pic(); const u64 tl0 = now_us(); mv_latch(); gfx_shown++;
++    if (!vgl_on) return;
++    flush(); mv_panels(); gput(); memset(&bst, 0xff, sizeof bst); st_gen = 0; { GTBEG(5); u64 t0 = now_us(); nx_gl_frame_swap(!movtex.on,inflight); st_swap = now_us() - t0; GTEND(5); } st_pic(); const u64 tl0 = now_us(); mv_latch(); gfx_shown++; { static u64 t; if (!(gfx_shown % 120)) {if(t) printf("-- NX real GS submissions displayed: %.2f/s (excludes generated frames)\n",120e6/(tl0-t));t=tl0;} }
+     if (shc.comp + shc.hit + shc.tn && gfx_shown % 32 == 0) { printf("-- SHC (picture %u): shaders %u compiled, %u from the card, %.1f ms; textures %u (%u by texel), convert %.1f ms, hand over %.1f ms\n", gfx_shown, shc.comp, shc.hit, shc.us / 1e3, shc.tn, shc.tslow, shc.tus / 1e3, shc.tup / 1e3); shc.comp = shc.hit = shc.tn = shc.tslow = 0; shc.us = shc.tus = shc.tup = 0; } gm_reset(); km_reset(); sk_free(); mm.ref = 0; zclr_n = 0; zc_all = 1; zc_n = 0; zc_dirty = 0;
+     static u32 n; if (++n % 120 == 0) { { extern u64 gs_p1[3]; printf("-- gs path 1 per picture: %llu records, %llu qw, %.2f ms\n", gs_p1[0] / 120, gs_p1[1] / 120, gs_p1[2] / 120e3); memset(gs_p1, 0, sizeof gs_p1); } printf("-- gs frame %u: %u draws, %u batches (%u world meshes), %u texture uploads; ms a frame: vif+vu %.1f, vu %.1f, kicks %.1f, flushes %.1f, textures %.1f, swap %.1f\n", frames, ndraw, nflush, ngm, ntexup, tacc[0] / 120e3, tacc[1] / 120e3, tacc[2] / 120e3, tacc[3] / 120e3, tacc[4] / 120e3, tacc[5] / 120e3); memset(tacc, 0, sizeof tacc); }
+     if (n % 600 == 0) { printf("-- world meshes: %u (%u not convertible), %u vertices, %u uses, %u unpacked late, %u stale, full %d\n", gm_nm, gm_bad, gm_nv, gm_hits, gm_lazy, gm_stale, gm_full); printf("-- skin: %u records, %u ring draws, %u ring full (600 pictures)\n", sk_nrec, sk_nskr, sk_rfull); sk_nrec = sk_nskr = sk_rfull = 0; }
+diff --git a/host/vu1.c b/host/vu1.c
+index 791146d..458a5a7 100644
+--- a/host/vu1.c
++++ b/host/vu1.c
+@@ -53,8 +53,33 @@ static void img_find_(void) { u32 fp[16]; int fpk = imf_on();
+     vp_dirty = 0; n_imgfind++; u32 h = 2166136261u; for (u32 i = 0; i < vp_hi * 2; i++) h = (h ^ vp[i]) * 16777619u;
+     for (cimg = 0; cimg < nimg && (img[cimg].h != h || img[cimg].n != vp_hi); cimg++); if (cimg == nimg) { if (nimg == 32) { cimg = -1; return; } img[nimg].h = h; memcpy(img[nimg].code, vp, sizeof vp); img[nimg++].n = vp_hi; }
+     if (fpk && nimfc < 64) { memcpy(imfc[nimfc].fp, fp, sizeof fp); imfc[nimfc].n = vp_hi; imfc[nimfc++].im = cimg; } }
+-void vu_imgdump(void) { if (!getenv("VUDUMP")) return; for (int i = 0; i < nimg; i++) { char n[64]; snprintf(n, sizeof n, "vuimg_%08x.bin", img[i].h); FILE *f = fopen(n, "wb"); if (!f) continue;
+-    fwrite(&img[i].n, 4, 1, f); fwrite(img[i].code, 4, 0x1000, f); fwrite(img[i].ent, 1, 0x800, f); fwrite(img[i].jr, 1, 0x800, f); fclose(f); } }
++void vu_imgdump(void) {
++#ifdef __vita__
++    static int enabled=-1;static u32 last[32];static int wrote[32];
++    if(enabled<0)enabled=cfg("NOVUCAPTURE")==0;
++    if(!enabled)return;
++#ifdef VU_INST_B
++    const char *dir=DIR "vu-b";
++#else
++    const char *dir=DIR "vu-a";
++#endif
++    mkdir(dir,0777);
++    for(int i=0;i<nimg;i++){
++        u32 h=2166136261u;
++        for(int k=0;k<0x800;k++){h=(h^img[i].ent[k])*16777619u;h=(h^img[i].jr[k])*16777619u;}
++        if(wrote[i]&&last[i]==h)continue;
++        char n[128],tmp[140];snprintf(n,sizeof n,"%s/vuimg_%08x.bin",dir,img[i].h);snprintf(tmp,sizeof tmp,"%s.tmp",n);
++        FILE *f=fopen(tmp,"wb");if(!f)continue;
++        int ok=fwrite(&img[i].n,4,1,f)==1&&fwrite(img[i].code,4,0x1000,f)==0x1000&&fwrite(img[i].ent,1,0x800,f)==0x800&&fwrite(img[i].jr,1,0x800,f)==0x800;
++        if(fclose(f))ok=0;
++        if(ok){remove(n);if(!rename(tmp,n)){wrote[i]=1;last[i]=h;}}
++    }
++#else
++    if(!getenv("VUDUMP"))return;
++    for(int i=0;i<nimg;i++){char n[64];snprintf(n,sizeof n,"vuimg_%08x.bin",img[i].h);FILE *f=fopen(n,"wb");if(!f)continue;
++    fwrite(&img[i].n,4,1,f);fwrite(img[i].code,4,0x1000,f);fwrite(img[i].ent,1,0x800,f);fwrite(img[i].jr,1,0x800,f);fclose(f);}
++#endif
++}
+ 
+ #ifndef __vita__
+ /* WORLDREF=1 (PC): the world program's per-vertex output (pairs 0x50-0x66: STQ, RGBA, XYZF2) recomputed in plain C from the raw vertex
+@@ -273,6 +298,7 @@ static u32 wp_run(u32 pc, u32 off);
+ static void vu_go(u32 pc) {
+     if (vr_mode < 0) vr_mode = getenv("VUMODE") ? atoi(getenv("VUMODE")) : 1;
+     if (vp_dirty) { vs_load(); img_find(); if (vs_cur >= 0) vs_tab[vs_cur]->im = cimg; }
++    if(cimg>=0)img[cimg].ent[pc&0x7ff]=1;
+ #ifndef __vita__
+     inv_h = cimg >= 0 ? img[cimg].h : 0; inv_src(0); if (inv_on > 0 && gs_draw) inv[inv_at(0, inv_h)].runs++;      /* DRAWINV (gs.c) */
+ #endif
+@@ -618,7 +644,9 @@ static int vu_thread(SceSize n, void *a) { for (;;) { Rec *c = ring_get(&qv); co
+         g_cur2 = 19960 + 40;      /* the thread's own loop: record dispatch, pass-through to the GS queue */
+ #endif
+         if ((c->type == J_VIF || c->type == J_VIFP) && c->flag == 1 && !vtl_on) { vtl_on = 1; ptl[(vtl_k * nvu + VU_INST) & 63][2] = now_us(); }
+-        if (c->type == J_FRAME) { ptl[(vtl_k++ * nvu + VU_INST) & 63][3] = now_us(); vtl_on = 0; }
++        if (c->type == J_FRAME) { ptl[(vtl_k++ * nvu + VU_INST) & 63][3] = now_us(); vtl_on = 0;
++            if(vtl_k==1||!(vtl_k%120)){vu_imgdump();printf("-- NX VU %d: images %d, interpreter runs %u, compiled fallbacks %u\n",VU_INST,nimg,vr_nint,vr_nfall);}
++        }
+         if (c->type == J_VIF || c->type == J_VIFP) { u32 len = c->len; VifP p = {0}; if (c->type == J_VIFP) { memcpy(&p, d, sizeof p); d = p.b; len = p.n; }
+             gs_draw = c->flag == 1; vshadow = c->flag == 2; TBEG(0); vif(d, len); if (!p.more) { km_flush(); k_close(); } TEND(0); vshadow = 0; if (c->type == J_VIFP) { __sync_synchronize(); if (!p.more) cpool_busy[p.k] = 0; __sync_fetch_and_sub(&pie_open[p.k], 1); } if (c->flag == 1 && !p.more) __sync_fetch_and_sub(&vu_pending, 1); }      /* more: the chain goes on in the next record (gs.c pie_send) */
+         else { u32 *e = c->type == J_P3 ? p2_rec(d, c->len, &p3_cut) : 0;      /* PATH3: as records too (an IMAGE upload stays as it is) */
+diff --git a/runtime/cpu.h b/runtime/cpu.h
+index d9ce5ac..3e7dd5e 100644
+--- a/runtime/cpu.h
++++ b/runtime/cpu.h
+@@ -23,7 +23,7 @@ extern u32 g_gp;
+ extern volatile int g_cur;
+ #define ENTER(n) int _sv = g_cur; g_cur = (n)
+ #define LEAVE (g_cur = _sv)
+-#elif defined(__arm__)
++#elif defined(__arm__) || defined(__aarch64__)
+ #define ENTER(n) ((void)0)
+ #define LEAVE ((void)0)
+ #else
+@@ -47,7 +47,7 @@ LDX(LB, s8, s8, 1) LDX(LH, s16, s16, 2) LDX(LW, s32, s32, 4) LDX(LBU, u8, u8, 1)
+ #define STX(N, T, n) I void N(u8 *m, u32 a, u64 v) { T t = (T)v; if (OK(a)) memcpy(m + a, &t, n); else io_write(a, v, n); }
+ STX(SB, u8, 1) STX(SH, u16, 2) STX(SW, u32, 4) STX(SD, u64, 8)
+ /* stack-relative (base register sp, recomp.py): the stacks are in main RAM, so no range check on the Vita; the PC checks it (sp_bad aborts) */
+-#ifdef __arm__
++#if defined(__arm__) || defined(__aarch64__)
+ #define SPOK(a) ((void)0)
+ #else
+ void sp_bad(u32 a);
+diff --git a/mk-nx.sh b/mk-nx.sh
+new file mode 100755
+--- /dev/null
++++ b/mk-nx.sh
+@@ -0,0 +1,20 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")"
++: "${DEVKITPRO:?set DEVKITPRO}"
++DEVKITA64="${DEVKITA64:-$DEVKITPRO/devkitA64}"
++export PATH="$DEVKITA64/bin:$DEVKITPRO/tools/bin:$PATH"
++P=$DEVKITPRO/portlibs/switch
++N=$DEVKITPRO/libnx
++mkdir -p build/nx
++export CC="$DEVKITA64/bin/aarch64-none-elf-gcc"
++export CFLAGS="-std=gnu11 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -O2 -D__SWITCH__ -D__vita__ -DRELEASE -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off -Iruntime -Igen -I$N/include -I$P/include -w -ffunction-sections -fdata-sections"
++for f in gen/*.c; do o=build/nx/"$(basename "$f" .c).o"; [[ -s "$o" && "$o" -nt "$f" && "$o" -nt runtime/cpu.h ]] || printf '%s\n' "$f"; done | xargs -r -P "${JOBS:-6}" -I{} bash -c '"$CC" $CFLAGS -c "$1" -o "build/nx/$(basename "$1" .c).o"' _ {}
++pids=()
++for f in host/host.c host/plm.c host/vurec_neon.c nx/compat.c nx/glbridge.c nx/texture_mod.c nx/fiber.S; do "$CC" $CFLAGS -c "$f" -o "build/nx/$(basename "${f%.*}").o" & pids+=("$!"); done
++RB="-Dv1=v1_b -Dvm=vm_b -Dvtop=vtop_b -Dvitop=vitop_b -Dvu_curmac=vu_curmac_b -Dxgkick=xgkick_b -Dtr_put=tr_put_b -Dvr_fallback=vr_fallback_b -Dvr_tab=vr_tab_b -Dvr_ntab=vr_ntab_b -Dg_cur2=g_cur4 -Dw_hook=w_hook_b -Ds_hook=s_hook_b"
++"$CC" $CFLAGS $RB -c host/vurec_neon.c -o build/nx/vurec_b.o & pids+=("$!")
++for pid in "${pids[@]}"; do wait "$pid"; done
++"$DEVKITA64/bin/aarch64-none-elf-g++" -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -specs="$N/switch.specs" -Wl,--gc-sections,-Map,build/nx/Hotsuma-NX.map -o build/nx/Hotsuma-NX.elf build/nx/*.o -L"$P/lib" -L"$N/lib" -Wl,--start-group -lavcodec -ldav1d -lavutil -lswresample -lglad -lEGL -lglapi -ldrm_nouveau -lnx -lz -lbz2 -llzma -lpng -lm -Wl,--end-group
++nacptool --create "Hotsuma NX" "Hotsuma Vita / NX" "0.0.4" build/nx/Hotsuma-NX.nacp
++elf2nro build/nx/Hotsuma-NX.elf build/nx/Hotsuma-NX.nro --nacp=build/nx/Hotsuma-NX.nacp
+diff --git a/nx/framegen.h b/nx/framegen.h
+new file mode 100644
+--- /dev/null
++++ b/nx/framegen.h
+@@ -0,0 +1,7 @@
++#ifndef HOTSUMA_NX_FRAMEGEN_H
++#define HOTSUMA_NX_FRAMEGEN_H
++void nx_fg_configure(int enabled);
++void nx_gl_frame_swap(int permit,int queue_depth);
++#endif
++void nx_fps_configure(int enabled);
++void nx_render_configure(int mode);
+diff --git a/nx/README-NX.md b/nx/README-NX.md
+new file mode 100644
+--- /dev/null
++++ b/nx/README-NX.md
+@@ -0,0 +1,10 @@
++# Hotsuma NX 0.0.4 Launcher
++Private fan port based on GalvarinoDev/shinobi-hotsuma-vita v0.0.2 (001ac96ea20015f24e21533950d515484160e988). GPL-3.0, game data excluded. Reuse 0.0.3-VU10 checkpoints privately.
++## Install
++Replace the NRO in sdmc:/switch/Hotsuma-NX/; retain your own US disc.iso and saves. Launch via title override (hold R while opening a game).
++## Launcher
++D-pad selects; A/B cycles; + starts; Y resets options. Aspect: original 4:3 or game projection widescreen 16:9. Resolution: 960x544 original path, 720x408 performance, 1440x816 or 1920x1088 supersampling (optional, may reduce FPS). Texture filter: original, linear, nearest. Optimized or original fog. Adaptive 2x GPU FG, optional source/generated FPS top right. Sound, cutscenes, controls and startup menu settings persist through marker files. Hold L+R at startup to reopen a hidden launcher.
++## HD textures
++Enable Dump Textures to save original decoded PNGs in textures-dump. Disable for playing normally; disk writing may stutter. Copy a PNG with the exact same filename into textures-hd, upscale/edit without changing its aspect ratio, preserve alpha. Enable HD Texture Pack and restart. Replacements must have an equal integer scale in both axes, maximum dimensions 4096 and 16MiB decoded per texture; active replacement cache budget 128MiB. Invalid/missing textures fall back to original. Film frames are excluded. Original fog path is used when replacements are enabled. User-supplied game data stays private.
++## Validation
++Initial 0.0.3 user run: 59.94 source GS submissions/s over 90 seconds, no interpolation, stock clocks. This release's PNG roundtrip/size validation, Mesa resolution target/readback, HUD state restore and frame interpolation were tested on desktop; device compatibility of new settings still requires Switch testing.
+diff --git a/nx/fiber.h b/nx/fiber.h
+new file mode 100644
+--- /dev/null
++++ b/nx/fiber.h
+@@ -0,0 +1,16 @@
++#ifndef NX_FIBER_H
++#define NX_FIBER_H
++#include <stdint.h>
++#include <string.h>
++typedef struct { uint64_t r[22]; } NxFiber;
++extern void nx_fiber_swap(NxFiber *, NxFiber *);
++extern void nx_fiber_entry(void);
++static inline void nx_fiber_init(NxFiber *f, void (*entry)(int), int id, void *stk, size_t size) {
++    memset(f,0,sizeof(*f));
++    f->r[0]=(uintptr_t)entry;
++    f->r[1]=(unsigned)id;
++    f->r[11]=(uintptr_t)nx_fiber_entry;
++    f->r[12]=((uintptr_t)stk+size)&~(uintptr_t)15;
++    __asm__ volatile("mrs %0,fpcr":"=r"(f->r[21]));
++}
++#endif
+diff --git a/nx/texture_mod.h b/nx/texture_mod.h
+new file mode 100644
+--- /dev/null
++++ b/nx/texture_mod.h
+@@ -0,0 +1,7 @@
++#ifndef NX_TEXTURE_MOD_H
++#define NX_TEXTURE_MOD_H
++#include <stdint.h>
++/* Allocate replacement only on decoded texture cache miss; caller frees it. */
++void nx_texture_configure(int dump, int replace);
++unsigned char *nx_texture_mod(const void *rgba,int w,int h,int *rw,int *rh);
++#endif
+diff --git a/nx/fiber.S b/nx/fiber.S
+new file mode 100644
+--- /dev/null
++++ b/nx/fiber.S
+@@ -0,0 +1,41 @@
++.text
++.global nx_fiber_swap
++.type nx_fiber_swap,%function
++nx_fiber_swap:
++    stp x19,x20,[x0,#0]
++    stp x21,x22,[x0,#16]
++    stp x23,x24,[x0,#32]
++    stp x25,x26,[x0,#48]
++    stp x27,x28,[x0,#64]
++    stp x29,x30,[x0,#80]
++    mov x2,sp
++    str x2,[x0,#96]
++    stp d8,d9,[x0,#104]
++    stp d10,d11,[x0,#120]
++    stp d12,d13,[x0,#136]
++    stp d14,d15,[x0,#152]
++    mrs x2,fpcr
++    str x2,[x0,#168]
++    ldp x19,x20,[x1,#0]
++    ldp x21,x22,[x1,#16]
++    ldp x23,x24,[x1,#32]
++    ldp x25,x26,[x1,#48]
++    ldp x27,x28,[x1,#64]
++    ldp x29,x30,[x1,#80]
++    ldr x2,[x1,#96]
++    mov sp,x2
++    ldp d8,d9,[x1,#104]
++    ldp d10,d11,[x1,#120]
++    ldp d12,d13,[x1,#136]
++    ldp d14,d15,[x1,#152]
++    ldr x2,[x1,#168]
++    msr fpcr,x2
++    ret
++.size nx_fiber_swap,.-nx_fiber_swap
++.global nx_fiber_entry
++.type nx_fiber_entry,%function
++nx_fiber_entry:
++    mov x0,x20
++    blr x19
++    brk #0
++.size nx_fiber_entry,.-nx_fiber_entry
+diff --git a/nx/test_presentation.py b/nx/test_presentation.py
+new file mode 100644
+--- /dev/null
++++ b/nx/test_presentation.py
+@@ -0,0 +1,52 @@
++"""Desktop GL smoke-test: actual C resolution helpers + overlay, state preserved."""
++import os, re, ctypes as C, subprocess, pathlib, tempfile
++os.environ['EGL_PLATFORM']='surfaceless'
++os.environ['LIBGL_ALWAYS_SOFTWARE']='1'
++root=pathlib.Path('.').resolve()
++sdk=pathlib.Path(os.environ['DEVKITPRO'])/'portlibs/switch/include'
++E=C.CDLL('libEGL.so.1',mode=C.RTLD_GLOBAL); G=C.CDLL('libGL.so.1',mode=C.RTLD_GLOBAL)
++P=C.c_void_p;I=C.c_int;U=C.c_uint;F=C.c_float
++def func(lib,n,r,*a):
++ x=getattr(lib,n);x.restype=r;x.argtypes=a;return x
++D=func(E,'eglGetDisplay',P,P)(None)
++assert func(E,'eglInitialize',U,P,P,P)(D,None,None)
++assert func(E,'eglBindAPI',U,U)(0x30a2)
++attrs=(I*17)(0x3040,8,0x3033,1,0x3024,8,0x3023,8,0x3022,8,0x3021,8,0x3025,24,0x3026,8,0x3038)
++conf=P();n=I()
++assert func(E,'eglChooseConfig',U,P,P,P,I,P)(D,attrs,C.byref(conf),1,C.byref(n)) and n.value
++ca=(I*7)(0x3098,4,0x30fb,3,0x30fd,1,0x3038)
++ctx=func(E,'eglCreateContext',P,P,P,P,P)(D,conf,None,ca);assert ctx
++sa=(I*5)(0x3057,960,0x3056,544,0x3038)
++surf=func(E,'eglCreatePbufferSurface',P,P,P,P)(D,conf,sa);assert surf
++assert func(E,'eglMakeCurrent',U,P,P,P,P)(D,surf,surf,ctx)
++fg=(root/'nx/framegen.inc').read_text()
++vs=fg[fg.index('static const char *fg_vs'):fg.index('static const char *fg_cs')]
++helpers=fg[fg.index('static GLuint fg_compile'):fg.index('void nx_fg_configure')]
++parts='\n'.join([vs,helpers,(root/'nx/presentation.inc').read_text(),(root/'nx/fps_overlay.inc').read_text()])
++names=sorted(set(re.findall(r'\b(gl[A-Z][A-Za-z0-9]+)\(',parts)))
++decls='\n'.join(f'#undef {name}\nextern __typeof__(*glad_{name}) {name};' for name in names)
++with tempfile.TemporaryDirectory() as td:
++ path=pathlib.Path(td)
++ src='#include <stdio.h>\n#include <string.h>\n#include <glad/glad.h>\n'+decls+'\n'+vs+helpers+'\n#include "'+str(root/'nx/presentation.inc')+'"\n#include "'+str(root/'nx/fps_overlay.inc')+'"\nvoid test_resolve(void){nx_render_resolve();}\nvoid test_resume(void){nx_render_resume();}\nvoid test_hud(void){hud.source=59.9;hud.gen=0;hud.dirty=1;hud_draw();}\n'
++ (path/'test.c').write_text(src)
++ subprocess.run(['cc','-fPIC','-shared','-O2','-I'+str(sdk),str(path/'test.c'),'-l:libGL.so.1','-o',str(path/'test.so')],check=True)
++ l=C.CDLL(str(path/'test.so'))
++ gl=lambda n,r,*a:func(G,n,r,*a)
++ l.nx_render_configure(2)
++ view=(I*4)();gl('glGetIntegerv',None,U,P)(0xba2,view);assert tuple(view)==(0,0,1440,816)
++ l.nx_viewport(118,0,724,544);gl('glGetIntegerv',None,U,P)(0xba2,view);assert tuple(view)==(177,0,1086,816)
++ gl('glDisable',None,U)(0xc11);gl('glClearColor',None,F,F,F,F)(.25,.5,.75,1);gl('glClear',None,U)(0x4000)
++ l.test_resolve()
++ pix=(C.c_ubyte*4)();gl('glReadPixels',None,I,I,I,I,U,U,P)(400,300,1,1,0x1908,0x1401,pix)
++ assert tuple(pix)==(64,128,191,255),tuple(pix)
++ l.nx_fps_configure(1)
++ gl('glViewport',None,I,I,I,I)(8,16,700,400);gl('glEnable',None,U)(0xc11);gl('glScissor',None,I,I,I,I)(10,10,20,20)
++ l.test_hud()
++ gl('glGetIntegerv',None,U,P)(0xba2,view);assert tuple(view)==(8,16,700,400)
++ assert gl('glIsEnabled',U,U)(0xc11)
++ gl('glReadPixels',None,I,I,I,I,U,U,P)(850,510,1,1,0x1908,0x1401,pix)
++ assert tuple(pix)!=(64,128,191,255),tuple(pix)
++ gl('glReadPixels',None,I,I,I,I,U,U,P)(400,300,1,1,0x1908,0x1401,pix);assert tuple(pix)==(64,128,191,255)
++ l.test_resume();bound=I();gl('glGetIntegerv',None,U,P)(0x8ca6,C.byref(bound));assert bound.value
++ assert gl('glGetError',U)()==0
++ print('Actual resolution target / scaled viewport / downsample / upper-right HUD / state restore passed.')
+diff --git a/nx/glbridge.c b/nx/glbridge.c
+new file mode 100644
+--- /dev/null
++++ b/nx/glbridge.c
+@@ -0,0 +1,69 @@
++#include <glad/glad.h>
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include "compat.h"
++#include <string.h>
++static EGLDisplay display;
++static EGLSurface surface;
++static EGLContext context;
++static GLuint vao,streams[8],indices,ab,eb;
++typedef void (APIENTRYP StorageFn)(GLenum,GLsizeiptr,const void*,GLbitfield);
++static StorageFn storage;
++#ifndef GL_MAP_PERSISTENT_BIT
++#define GL_MAP_PERSISTENT_BIT 0x0040
++#define GL_MAP_COHERENT_BIT 0x0080
++#endif
++static void fail(const char *s){fprintf(stderr,"NX GL: %s (%x)\n",s,eglGetError());nx_exit(1);}
++void nx_gl_init(void){
++ NWindow *win=nwindowGetDefault();
++ if(R_FAILED(nwindowSetDimensions(win,960,544)))fail("window size");
++ display=eglGetDisplay(EGL_DEFAULT_DISPLAY);
++ if(display==EGL_NO_DISPLAY||!eglInitialize(display,0,0)||!eglBindAPI(EGL_OPENGL_API))fail("EGL initialize");
++ EGLConfig config; EGLint n=0; const EGLint attr[]={EGL_RENDERABLE_TYPE,EGL_OPENGL_BIT,EGL_SURFACE_TYPE,EGL_WINDOW_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_DEPTH_SIZE,24,EGL_STENCIL_SIZE,8,EGL_NONE};
++ if(!eglChooseConfig(display,attr,&config,1,&n)||!n)fail("EGL config");
++ surface=eglCreateWindowSurface(display,config,win,0);
++ const EGLint ctx[]={EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR,EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR,EGL_CONTEXT_MAJOR_VERSION_KHR,4,EGL_CONTEXT_MINOR_VERSION_KHR,3,EGL_NONE};
++ context=eglCreateContext(display,config,EGL_NO_CONTEXT,ctx);
++ if(surface==EGL_NO_SURFACE||context==EGL_NO_CONTEXT||!eglMakeCurrent(display,surface,surface,context))fail("EGL context");
++ if(!gladLoadGLLoader((GLADloadproc)eglGetProcAddress))fail("GL loader");
++ storage=(StorageFn)eglGetProcAddress("glBufferStorage");
++ if(!storage)fail("GL_ARB_buffer_storage unavailable");
++ glGenVertexArrays(1,&vao);glBindVertexArray(vao);glGenBuffers(8,streams);glGenBuffers(1,&indices);
++ eglSwapInterval(display,1);printf("NX GL: %s; %s\n",glGetString(GL_RENDERER),glGetString(GL_VERSION));
++}
++void nx_gl_release(void){glFinish();if(!eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT))fail("release GL");}
++void nx_gl_acquire(void){if(!eglBindAPI(EGL_OPENGL_API)||!eglMakeCurrent(display,surface,surface,context))fail("acquire GL");}
++void nx_gl_swap(void){/* Wait for originally persistently mapped geometry before reusing its slots. */
++ glFinish();if(!eglSwapBuffers(display,surface))fail("swap");}
++typedef struct {GLuint buffer;GLint n; GLenum type;GLboolean norm,en;GLsizei stride;const void *ptr;} At;
++static At at[8];
++void nx_buffer_bind(GLenum t,GLuint b){if(t==GL_ARRAY_BUFFER)ab=b;else if(t==GL_ELEMENT_ARRAY_BUFFER)eb=b;glBindBuffer(t,b);}
++void nx_buffer_data(GLenum t,GLsizeiptr n,const void *p,GLenum usage){storage(t,n,p,GL_MAP_WRITE_BIT|GL_MAP_PERSISTENT_BIT|GL_MAP_COHERENT_BIT);if(glGetError()!=GL_NO_ERROR)fail("persistent buffer allocation");}
++void *nx_buffer_map(GLenum t,GLenum mode){GLint sz=0;glGetBufferParameteriv(t,GL_BUFFER_SIZE,&sz);return glMapBufferRange(t,0,sz,GL_MAP_WRITE_BIT|GL_MAP_PERSISTENT_BIT|GL_MAP_COHERENT_BIT);}
++GLboolean nx_buffer_unmap(GLenum t){return GL_TRUE;} /* mapped for the lifetime of the immutable world/skin pools */
++void nx_attrib(GLuint i,GLint n,GLenum t,GLboolean norm,GLsizei str,const void *ptr){if(i>=8)fail("attribute index");at[i]=(At){ab,n,t,norm,at[i].en,str,ptr};if(ab)glVertexAttribPointer(i,n,t,norm,str,ptr);}
++void nx_enable(GLuint i){at[i].en=1;glEnableVertexAttribArray(i);}
++void nx_disable(GLuint i){at[i].en=0;glDisableVertexAttribArray(i);}
++static size_t type_size(GLenum t){return t==GL_UNSIGNED_BYTE||t==GL_BYTE?1:t==GL_SHORT||t==GL_UNSIGNED_SHORT?2:4;}
++static void attrib_upload(unsigned count){
++ unsigned done=0;
++ for(unsigned i=0;i<8;i++){const At *a=&at[i];if(!a->en||a->buffer||(done&(1u<<i)))continue;
++  const size_t elem=a->n*type_size(a->type),stride=a->stride?a->stride:elem;uintptr_t base=(uintptr_t)a->ptr;
++  unsigned group=1u<<i; size_t end=elem;
++  /* The original arrays are interleaved BV/GV/SV. Upload each group once, not once per attribute. */
++  for(unsigned j=i+1;j<8;j++){const At *b=&at[j];size_t e=b->n*type_size(b->type),st=b->stride?b->stride:e;uintptr_t ptr=(uintptr_t)b->ptr;
++   if(b->en&&!b->buffer&&st==stride&&ptr>=base&&ptr-base<stride&&ptr-base+e<=stride){group|=1u<<j;if(ptr-base+e>end)end=ptr-base+e;}}
++  size_t size=count?(count-1)*stride+end:0;
++  glBindBuffer(GL_ARRAY_BUFFER,streams[i]);glBufferData(GL_ARRAY_BUFFER,size,(const void*)base,GL_STREAM_DRAW);
++  for(unsigned j=i;j<8;j++)if(group&(1u<<j)){const At *b=&at[j];glVertexAttribPointer(j,b->n,b->type,b->norm,b->stride,(const void*)((uintptr_t)b->ptr-base));}
++  done|=group;
++ }
++ glBindBuffer(GL_ARRAY_BUFFER,ab);
++}
++void nx_arrays(GLenum mode,GLint first,GLsizei n){if(n<=0)return;attrib_upload(first+n);glDrawArrays(mode,first,n);}
++void nx_elements(GLenum mode,GLsizei n,GLenum type,const void *idx){if(n<=0)return;if(!eb){if(type!=GL_UNSIGNED_SHORT)fail("index type");const uint16_t *p=idx;unsigned max=0;for(int i=0;i<n;i++)if(p[i]>max)max=p[i];attrib_upload(max+1);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,indices);glBufferData(GL_ELEMENT_ARRAY_BUFFER,n*2,idx,GL_STREAM_DRAW);}glDrawElements(mode,n,type,eb?idx:0);if(!eb)glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,0);}
++void nx_upload_alpha(const void *p){glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1024,512,GL_RED,GL_UNSIGNED_BYTE,p);}
++void nx_link(GLuint p){glLinkProgram(p);GLint ok=0;glGetProgramiv(p,GL_LINK_STATUS,&ok);if(!ok){char buf[4096];glGetProgramInfoLog(p,sizeof buf,0,buf);fprintf(stderr,"GL link: %s\n",buf);fail("shader link");}}
++
++#include "presentation.inc"
++#include "framegen.inc"
+diff --git a/nx/compat.h b/nx/compat.h
+new file mode 100644
+--- /dev/null
++++ b/nx/compat.h
+@@ -0,0 +1,82 @@
++#ifndef HOTSUMA_NX_COMPAT_H
++#define HOTSUMA_NX_COMPAT_H
++#include <switch.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <time.h>
++#include <stdatomic.h>
++#include "fiber.h"
++/* The original Vita code uses integer object handles. Keep these local to the
++ * compatibility layer; guest PS2 handle semantics are entirely unchanged. */
++typedef int SceUID;
++typedef size_t SceSize;
++typedef unsigned SceUInt;
++typedef Mutex SceKernelLwMutexWork;
++typedef struct { size_t size; uint64_t runClocks; } SceKernelThreadInfo;
++typedef int (*NxThreadEntry)(SceSize,void *);
++enum { SCE_KERNEL_CPU_MASK_USER_0=0x10000, SCE_KERNEL_CPU_MASK_USER_1=0x20000, SCE_KERNEL_CPU_MASK_USER_2=0x40000 };
++SceUID sceKernelCreateThread(const char *, NxThreadEntry, int, size_t, int, int, void *);
++int sceKernelStartThread(SceUID,SceSize,void *);
++int sceKernelWaitThreadEnd(SceUID,int *,void *);
++int sceKernelDeleteThread(SceUID);
++SceUID sceKernelGetThreadId(void);
++int sceKernelGetCpuId(void);
++int sceKernelChangeThreadCpuAffinityMask(SceUID,int);
++int sceKernelChangeThreadPriority(SceUID,int);
++int sceKernelGetThreadInfo(SceUID,SceKernelThreadInfo *);
++SceUID sceKernelCreateSema(const char *,int,int,int,void *);
++int sceKernelWaitSema(SceUID,int,SceUInt *);
++int sceKernelSignalSema(SceUID,int);
++static inline int sceKernelCreateLwMutex(Mutex *m,const char *n,int a,int b,void *c){mutexInit(m);return 0;}
++static inline int sceKernelLockLwMutex(Mutex *m,int a,void *b){mutexLock(m);return 0;}
++static inline int sceKernelUnlockLwMutex(Mutex *m,int a){mutexUnlock(m);return 0;}
++static inline int sceKernelDelayThread(uint64_t us){svcSleepThread(us*1000);return 0;}
++static inline uint64_t sceKernelGetProcessTimeWide(void){return armTicksToNs(armGetSystemTick())/1000;}
++static inline int sceIoOpen(const char *p,int f,int mode){return open(p,f,mode);}
++int sceIoPread(int fd,void *b,size_t n,uint64_t off);
++#define SCE_O_RDONLY O_RDONLY
++#define SCE_CTRL_SELECT 1
++#define SCE_CTRL_START 8
++#define SCE_CTRL_UP 0x10
++#define SCE_CTRL_RIGHT 0x20
++#define SCE_CTRL_DOWN 0x40
++#define SCE_CTRL_LEFT 0x80
++#define SCE_CTRL_LTRIGGER 0x100
++#define SCE_CTRL_RTRIGGER 0x200
++#define SCE_CTRL_TRIANGLE 0x1000
++#define SCE_CTRL_CIRCLE 0x2000
++#define SCE_CTRL_CROSS 0x4000
++#define SCE_CTRL_SQUARE 0x8000
++#define SCE_CTRL_MODE_ANALOG_WIDE 0
++#define SCE_CTRL_ZL 0x10000
++#define SCE_CTRL_ZR 0x20000
++#define SCE_CTRL_L3 0x40000
++#define SCE_CTRL_R3 0x80000
++typedef struct { uint32_t buttons; uint8_t lx,ly,rx,ry; } SceCtrlData;
++typedef struct { unsigned reportNum; struct { int x,y; } report[16]; } SceTouchData;
++#define SCE_TOUCH_PORT_FRONT 0
++#define SCE_TOUCH_PORT_BACK 1
++#define SCE_TOUCH_SAMPLING_STATE_START 1
++void nx_platform_init(void);
++int sceCtrlPeekBufferPositive(int,SceCtrlData *,int);
++static inline int sceCtrlSetSamplingMode(int n){return 0;}
++static inline int sceTouchSetSamplingState(int p,int s){return 0;}
++static inline int sceTouchPeek(int p,SceTouchData *t,int n){t->reportNum=0;return 0;}
++#define SCE_AUDIO_OUT_PORT_TYPE_BGM 0
++#define SCE_AUDIO_OUT_MODE_STEREO 0
++#define SCE_AUDIO_VOLUME_FLAG_L_CH 1
++#define SCE_AUDIO_VOLUME_FLAG_R_CH 2
++#define SCE_AUDIO_OUT_MAX_VOL 32767
++#define SCE_AUDIO_VOLUME_0DB 32767
++int sceAudioOutOpenPort(int,int,int,int);
++int sceAudioOutOutput(int,const void *);
++int sceAudioOutSetVolume(int,int,int *);
++void nx_exit(int) __attribute__((noreturn));
++void nx_gl_init(void);
++void nx_gl_release(void);
++void nx_gl_acquire(void);
++void nx_gl_swap(void);
++#endif
+diff --git a/nx/test_shaders.py b/nx/test_shaders.py
+new file mode 100644
+--- /dev/null
++++ b/nx/test_shaders.py
+@@ -0,0 +1,48 @@
++import os,ctypes as C,re,ast,pathlib,subprocess
++os.environ['EGL_PLATFORM']='surfaceless'
++os.environ['LIBGL_ALWAYS_SOFTWARE']='1'
++E=C.CDLL('libEGL.so.1');G=C.CDLL('libGL.so.1')
++P=C.c_void_p;I=C.c_int;U=C.c_uint;S=C.c_char_p
++def f(lib,n,r,*a):
++ x=getattr(lib,n);x.restype=r;x.argtypes=a;return x
++D=f(E,'eglGetDisplay',P,P)(None)
++assert f(E,'eglInitialize',U,P,P,P)(D,None,None)
++assert f(E,'eglBindAPI',U,U)(0x30a2)
++attrs=(I*5)(0x3040,8,0x3033,1,0x3038);conf=P();n=I()
++assert f(E,'eglChooseConfig',U,P,P,P,I,P)(D,attrs,C.byref(conf),1,C.byref(n)) and n.value
++ca=(I*7)(0x3098,4,0x30fb,3,0x30fd,1,0x3038)
++ctx=f(E,'eglCreateContext',P,P,P,P,P)(D,conf,None,ca);assert ctx
++assert f(E,'eglMakeCurrent',U,P,P,P,P)(D,None,None,ctx)
++new=f(G,'glCreateShader',U,U);source=f(G,'glShaderSource',None,U,I,P,P);compile=f(G,'glCompileShader',None,U);get=f(G,'glGetShaderiv',None,U,U,P);log=f(G,'glGetShaderInfoLog',None,U,I,P,P)
++pc=f(G,'glCreateProgram',U);attach=f(G,'glAttachShader',None,U,U);link=f(G,'glLinkProgram',None,U);pg=f(G,'glGetProgramiv',None,U,U,P);pl=f(G,'glGetProgramInfoLog',None,U,I,P,P)
++delete=f(G,'glDeleteProgram',None,U);ds=f(G,'glDeleteShader',None,U)
++def sh(typ,src,pre=''):
++ h=new(typ);b=('#version 430 core\n'+pre+src).encode();a=S(b);source(h,1,C.byref(a),None);compile(h);ok=I();get(h,0x8b81,C.byref(ok))
++ if not ok.value:
++  buf=C.create_string_buffer(8192);log(h,len(buf),None,buf);raise RuntimeError(buf.value.decode()+'\n'+src)
++ return h
++def do_link(v,frag):
++ p=pc();attach(p,v);attach(p,frag);link(p);ok=I();pg(p,0x8b82,C.byref(ok))
++ if not ok.value:
++  buf=C.create_string_buffer(8192);pl(p,len(buf),None,buf);raise RuntimeError(buf.value.decode())
++ delete(p)
++code=pathlib.Path('host/vgl.c').read_text()
++def literal(name):return ast.literal_eval(re.search(r'static const char \*'+name+r'\s*=\s*("(?:\\.|[^"\\])*")',code)[1])
++verts=[sh(0x8b31,literal('vsrc')),sh(0x8b31,literal('gm_vsrc'))]
++for j in range(6):
++ verts.append(sh(0x8b31,literal('sk_vsrc'),f'#define SKV 0\n#define LM {j>>1}\n#define ENV {j&1}\n'))
++for j in range(6):
++ v=sh(0x8b31,literal('sk_vsrc'),f'#define SKV 1\n#define LM {j>>1}\n#define ENV {j&1}\n');ds(v)
++menu=pathlib.Path('host/shaders.h').read_text()
++keys=sorted({int(x) for x in re.findall(r'\b\d+\b',menu)})
++n=0
++for k in keys:
++ r=k%160;t=r>>4;gm=(k%1280)//160
++ if gm>=len(verts):continue
++ defs=f'#define TME {int(t>0)}\n#define TFX {(t-1)//2 if t else 0}\n#define TCC {(t-1)&1 if t else 0}\n#define FGE {(r>>3)&1}\n#define ATST {r&7}\n#define Q1 {k//1280}\n#define HALF 1\n'
++ frag=sh(0x8b30,literal('fsrc'),defs);do_link(verts[gm],frag);ds(frag);n+=1
++# Compile standalone auxiliary shaders, including optional half-resolution mist.
++for m in re.finditer(r'"(?:\\.|[^"\\])*"',code):
++ if 'void main()' not in m[0] or m[0] in [re.search(r'static const char \*'+name+r'\s*=\s*("(?:\\.|[^"\\])*")',code)[1] for name in ('vsrc','fsrc','gm_vsrc','sk_vsrc')]:continue
++ src=ast.literal_eval(m[0]);v=sh(0x8b31 if 'gl_Position' in src else 0x8b30,src);ds(v)
++print(f'Validated {n} upstream shader variants on Mesa OpenGL 4.3; standalone shaders compiled.')
+diff --git a/nx/compat.c b/nx/compat.c
+new file mode 100644
+--- /dev/null
++++ b/nx/compat.c
+@@ -0,0 +1,75 @@
++#include "compat.h"
++#include <string.h>
++#include <malloc.h>
++#define NOBJ 64
++typedef struct { Thread t; NxThreadEntry fn; SceSize size; void *arg; uint64_t mask; int used,ret; } Obj;
++static Obj th[NOBJ];
++static struct { Mutex lock; CondVar cv; int val,max,used; } sem[NOBJ];
++static Mutex objects;
++static _Thread_local int tid;
++static PadState pad;
++static uint64_t coremask=7;
++static int priority(int p){int v=0x2c+(p-0x10000100); return v<0x20?0x20:v>0x3f?0x3f:v;}
++static uint64_t mask_for(int m){return (m ? ((unsigned)m>>16)&15u : coremask)&coremask;}
++static Handle handle(int id){return id ? th[id].t.handle : CUR_THREAD_HANDLE;}
++static void nx_fp(void);
++static void thread_entry(void *p){nx_fp();Obj *o=p;tid=o-th;o->ret=o->fn(o->size,o->arg);}
++static void nx_fp(void){uint64_t x; __asm__ volatile("mrs %0,fpcr":"=r"(x));x|=(1ull<<24)|(1ull<<25);__asm__ volatile("msr fpcr,%0"::"r"(x));}
++void nx_platform_init(void){nx_fp();mutexInit(&objects);svcGetInfo(&coremask,InfoType_CoreMask,CUR_PROCESS_HANDLE,0);coremask &=7; if(!coremask)coremask=7;padConfigureInput(1,HidNpadStyleSet_NpadStandard);padInitializeDefault(&pad);}
++SceUID sceKernelCreateThread(const char *name,NxThreadEntry fn,int pri,size_t stack,int attr,int mask,void *opt){
++ uint64_t m=mask_for(mask);if(!m)return -1;mutexLock(&objects);
++ int id=1;while(id<NOBJ&&th[id].used)id++;if(id==NOBJ){mutexUnlock(&objects);return -1;}
++ Obj *o=&th[id];o->used=1;o->fn=fn;o->mask=m;
++ Result r=threadCreate(&o->t,thread_entry,o,NULL,(stack+0xfff)&~0xffful,priority(pri),__builtin_ctzll(m));
++ if(R_SUCCEEDED(r))r=svcSetThreadCoreMask(o->t.handle,__builtin_ctzll(m),m);
++ if(R_FAILED(r)){if(o->t.handle)threadClose(&o->t);memset(o,0,sizeof(*o));id=-1;}
++ mutexUnlock(&objects);return id;}
++int sceKernelStartThread(SceUID id,SceSize size,void *arg){if(id<=0||id>=NOBJ||!th[id].used)return -1;th[id].size=size;th[id].arg=arg;return R_SUCCEEDED(threadStart(&th[id].t))?0:-1;}
++int sceKernelWaitThreadEnd(SceUID id,int *status,void *ignored){if(id<=0||id>=NOBJ)return -1;Result r=threadWaitForExit(&th[id].t);if(status)*status=th[id].ret;return R_SUCCEEDED(r)?0:-1;}
++int sceKernelDeleteThread(SceUID id){if(id<=0||id>=NOBJ)return -1;threadClose(&th[id].t);memset(&th[id],0,sizeof(th[id]));return 0;}
++SceUID sceKernelGetThreadId(void){return tid;}
++int sceKernelGetCpuId(void){return svcGetCurrentProcessorNumber();}
++int sceKernelChangeThreadCpuAffinityMask(SceUID id,int mask){uint64_t m=mask_for(mask);return m&&R_SUCCEEDED(svcSetThreadCoreMask(handle(id),__builtin_ctzll(m),m))?0:-1;}
++int sceKernelChangeThreadPriority(SceUID id,int p){return R_SUCCEEDED(svcSetThreadPriority(handle(id),priority(p)))?0:-1;}
++int sceKernelGetThreadInfo(SceUID id,SceKernelThreadInfo *t){uint64_t ticks=0;Result r=svcGetInfo(&ticks,InfoType_ThreadTickCount,handle(id),-1);if(R_FAILED(r))return -1;t->runClocks=armTicksToNs(ticks)/1000;return 0;}
++SceUID sceKernelCreateSema(const char *name,int attr,int init,int max,void *opt){mutexLock(&objects);int i=1;while(i<NOBJ&&sem[i].used)i++;if(i<NOBJ){sem[i].used=1;mutexInit(&sem[i].lock);condvarInit(&sem[i].cv);sem[i].val=init;sem[i].max=max;}mutexUnlock(&objects);return i<NOBJ?i:-1;}
++int sceKernelWaitSema(SceUID id,int n,SceUInt *to){
++ if(id<=0||id>=NOBJ||!sem[id].used)return -1;
++ uint64_t start=sceKernelGetProcessTimeWide();mutexLock(&sem[id].lock);
++ while(sem[id].val<n){
++  uint64_t delay=UINT64_MAX;
++  if(to){uint64_t elapsed=sceKernelGetProcessTimeWide()-start;if(elapsed>=*to){mutexUnlock(&sem[id].lock);return -1;}delay=(*to-elapsed)*1000;}
++  Result r=condvarWaitTimeout(&sem[id].cv,&sem[id].lock,delay);
++  if(R_FAILED(r)&&sem[id].val<n){mutexUnlock(&sem[id].lock);return -1;}
++ }
++ sem[id].val-=n;mutexUnlock(&sem[id].lock);return 0;
++}
++int sceKernelSignalSema(SceUID id,int n){
++ if(id<=0||id>=NOBJ||!sem[id].used)return -1;
++ mutexLock(&sem[id].lock);int v=sem[id].val+n;sem[id].val=v>sem[id].max?sem[id].max:v;
++ condvarWakeOne(&sem[id].cv);mutexUnlock(&sem[id].lock);return 0;
++}
++static uint8_t axis(int v,int inv){if(inv)v=-v;v=(v+32768)/256;return v<0?0:v>255?255:v;}
++int sceCtrlPeekBufferPositive(int port,SceCtrlData *d,int n){if(!appletMainLoop())nx_exit(0);padUpdate(&pad);uint64_t k=padGetButtons(&pad);uint32_t b=0;
++#define MAP(a,c) if(k&HidNpadButton_##a)b|=SCE_CTRL_##c
++ MAP(Minus,SELECT);MAP(Plus,START);MAP(Up,UP);MAP(Right,RIGHT);MAP(Down,DOWN);MAP(Left,LEFT);
++ MAP(L,LTRIGGER);MAP(R,RTRIGGER);MAP(ZL,ZL);MAP(ZR,ZR);MAP(StickL,L3);MAP(StickR,R3);
++ MAP(X,TRIANGLE);MAP(A,CIRCLE);MAP(B,CROSS);MAP(Y,SQUARE);
++#undef MAP
++ HidAnalogStickState l=padGetStickPos(&pad,0),r=padGetStickPos(&pad,1);
++ *d=(SceCtrlData){b,axis(l.x,0),axis(l.y,1),axis(r.x,0),axis(r.y,1)};return 1;}
++static AudioOutBuffer ab[3];static void *pcm[3];static int ready;static unsigned next;
++int sceAudioOutOpenPort(int type,int ns,int rate,int mode){if(rate!=48000||ns!=1024||R_FAILED(audoutInitialize())||R_FAILED(audoutStartAudioOut()))return -1;for(int i=0;i<3;i++){pcm[i]=memalign(0x1000,0x1000);if(!pcm[i])return -1;ab[i]=(AudioOutBuffer){.buffer=pcm[i],.buffer_size=0x1000,.data_size=0x1000};}ready=1;return 1;}
++int sceAudioOutSetVolume(int p,int flags,int *vol){return 0;}
++int sceAudioOutOutput(int p,const void *samples){if(!ready){sceKernelDelayThread(21333);return -1;}
++ unsigned i=next++%3;if(next>3){AudioOutBuffer *released=NULL;u32 num=0;if(R_FAILED(audoutWaitPlayFinish(&released,&num,UINT64_MAX)))return -1;}
++ memcpy(pcm[i],samples,4096);armDCacheFlush(pcm[i],4096);return R_SUCCEEDED(audoutAppendAudioOutBuffer(&ab[i]))?0:-1;}
++void nx_exit(int n){fflush(NULL);exit(n);}
++static Mutex pread_mutex;
++int sceIoPread(int fd,void *b,size_t n,uint64_t off){
++ mutexLock(&pread_mutex);
++ int ret=-1;
++ if(lseek(fd,(off_t)off,SEEK_SET)>=0)ret=read(fd,b,n);
++ mutexUnlock(&pread_mutex);
++ return ret;
++}
+diff --git a/nx/presentation.inc b/nx/presentation.inc
+new file mode 100644
+--- /dev/null
++++ b/nx/presentation.inc
+@@ -0,0 +1,32 @@
++/* Offscreen resolution targets preserve the original 960x544 path when mode=0. */
++static struct {GLuint fb,color,depth;int w,h;} rt;
++static int scaled(int n,int dim,int base){return n*dim/base;}
++void nx_viewport(GLint x,GLint y,GLsizei w,GLsizei h){
++ if(rt.fb){int x2=scaled(x+w,rt.w,960),y2=scaled(y+h,rt.h,544);x=scaled(x,rt.w,960);y=scaled(y,rt.h,544);w=x2-x;h=y2-y;}glViewport(x,y,w,h);
++}
++void nx_scissor(GLint x,GLint y,GLsizei w,GLsizei h){
++ if(rt.fb){int x2=scaled(x+w,rt.w,960),y2=scaled(y+h,rt.h,544);x=scaled(x,rt.w,960);y=scaled(y,rt.h,544);w=x2-x;h=y2-y;}glScissor(x,y,w,h);
++}
++void nx_render_configure(int mode){
++ static const int dims[][2]={{960,544},{720,408},{1440,816},{1920,1088}};
++ if(mode<1||mode>3){printf("-- NX resolution: 960x544 (original target)\n");return;}
++ rt.w=dims[mode][0];rt.h=dims[mode][1];GLint tex,rb;glGetIntegerv(GL_TEXTURE_BINDING_2D,&tex);glGetIntegerv(GL_RENDERBUFFER_BINDING,&rb);
++ glGenFramebuffers(1,&rt.fb);glBindFramebuffer(GL_FRAMEBUFFER,rt.fb);
++ glGenTextures(1,&rt.color);glBindTexture(GL_TEXTURE_2D,rt.color);glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,rt.w,rt.h,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
++ glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
++ glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,rt.color,0);
++ glGenRenderbuffers(1,&rt.depth);glBindRenderbuffer(GL_RENDERBUFFER,rt.depth);glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH24_STENCIL8,rt.w,rt.h);
++ glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_RENDERBUFFER,rt.depth);
++ GLenum status=glCheckFramebufferStatus(GL_FRAMEBUFFER),err=glGetError();
++ glBindTexture(GL_TEXTURE_2D,tex);glBindRenderbuffer(GL_RENDERBUFFER,rb);
++ if(status!=GL_FRAMEBUFFER_COMPLETE||err!=GL_NO_ERROR){glBindFramebuffer(GL_FRAMEBUFFER,0);glDeleteFramebuffers(1,&rt.fb);glDeleteRenderbuffers(1,&rt.depth);glDeleteTextures(1,&rt.color);memset(&rt,0,sizeof rt);printf("-- NX resolution target unavailable; using original\n");return;}
++ glDisable(GL_SCISSOR_TEST);glViewport(0,0,rt.w,rt.h);glColorMask(1,1,1,1);glDepthMask(1);glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
++ printf("-- NX internal resolution: %dx%d (scaled to 960x544)\n",rt.w,rt.h);
++}
++static void nx_render_resolve(void){
++ if(!rt.fb)return;
++ GLboolean sc=glIsEnabled(GL_SCISSOR_TEST);glDisable(GL_SCISSOR_TEST);glBindFramebuffer(GL_READ_FRAMEBUFFER,rt.fb);glBindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
++ glBlitFramebuffer(0,0,rt.w,rt.h,0,0,960,544,GL_COLOR_BUFFER_BIT,GL_LINEAR);
++ glBindFramebuffer(GL_FRAMEBUFFER,0);if(sc)glEnable(GL_SCISSOR_TEST);
++}
++static void nx_render_resume(void){if(rt.fb)glBindFramebuffer(GL_FRAMEBUFFER,rt.fb);}
+diff --git a/nx/glbridge.h b/nx/glbridge.h
+new file mode 100644
+--- /dev/null
++++ b/nx/glbridge.h
+@@ -0,0 +1,35 @@
++#ifndef NX_GLBRIDGE_H
++#define NX_GLBRIDGE_H
++#include <glad/glad.h>
++#include "compat.h"
++#include "framegen.h"
++#define GL_CG_VERTEX_SHADER_EXT GL_VERTEX_SHADER
++#define GL_CG_FRAGMENT_SHADER_EXT GL_FRAGMENT_SHADER
++static const GLboolean is_splashscreen_active=0;
++void nx_buffer_bind(GLenum,GLuint);
++void nx_buffer_data(GLenum,GLsizeiptr,const void *,GLenum);
++void *nx_buffer_map(GLenum,GLenum);
++GLboolean nx_buffer_unmap(GLenum);
++void nx_attrib(GLuint,GLint,GLenum,GLboolean,GLsizei,const void *);
++void nx_enable(GLuint);
++void nx_disable(GLuint);
++void nx_arrays(GLenum,GLint,GLsizei);
++void nx_elements(GLenum,GLsizei,GLenum,const void *);
++void nx_upload_alpha(const void *);
++void nx_link(GLuint);
++void nx_viewport(GLint,GLint,GLsizei,GLsizei);
++void nx_scissor(GLint,GLint,GLsizei,GLsizei);
++#define glViewport nx_viewport
++#define glScissor nx_scissor
++#define glBindBuffer nx_buffer_bind
++#define glBufferData nx_buffer_data
++#define glMapBuffer nx_buffer_map
++#define glUnmapBuffer nx_buffer_unmap
++#define glVertexAttribPointer nx_attrib
++#define glEnableVertexAttribArray nx_enable
++#define glDisableVertexAttribArray nx_disable
++#define glDrawArrays nx_arrays
++#define glDrawElements nx_elements
++#define glLinkProgram nx_link
++#define vglSwapBuffers(x) nx_gl_swap()
++#endif
+diff --git a/nx/texture_mod.c b/nx/texture_mod.c
+new file mode 100644
+--- /dev/null
++++ b/nx/texture_mod.c
+@@ -0,0 +1,49 @@
++#include "texture_mod.h"
++#include <png.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <stdint.h>
++#ifndef ROOT
++#define ROOT "sdmc:/switch/Hotsuma-NX/"
++#endif
++#define CAP_BYTES (16u*1024u*1024u)
++static int dumping,replacing;
++static uint64_t seen[4096];
++static unsigned char dumped[4096];
++void nx_texture_configure(int dump,int replace){
++ dumping=dump;replacing=replace;
++ if(dumping)mkdir(ROOT "textures-dump",0777);
++ if(replacing)mkdir(ROOT "textures-hd",0777);
++ if(dump||replace)printf("-- NX texture packs: dump=%d replace=%d (PNG RGBA)\n",dump,replace);
++}
++static uint64_t digest(const unsigned char *p,int w,int h){
++ uint64_t v=14695981039346656037ull;
++ for(int i=0;i<4;i++){v=(v^((w>>(i*8))&255))*1099511628211ull;v=(v^((h>>(i*8))&255))*1099511628211ull;}
++ for(size_t i=0;i<(size_t)w*h*4;i++)v=(v^p[i])*1099511628211ull;
++ return v?v:1;
++}
++unsigned char *nx_texture_mod(const void *rgba,int w,int h,int *rw,int *rh){
++ *rw=w;*rh=h;if((!dumping&&!replacing)||w<=0||h<=0||w>1024||h>1024)return NULL;
++ uint64_t hash=digest(rgba,w,h);unsigned slot=(unsigned)(hash^(hash>>32))&4095;
++ if(seen[slot]!=hash){seen[slot]=hash;dumped[slot]=0;}
++ char path[128],tmp[140];struct stat st;
++ if(dumping&&!dumped[slot]){
++  dumped[slot]=1;snprintf(path,sizeof path,ROOT "textures-dump/%016llx_%dx%d.png",(unsigned long long)hash,w,h);
++  if(stat(path,&st)!=0){
++   snprintf(tmp,sizeof tmp,"%s.tmp",path);png_image im={0};im.version=PNG_IMAGE_VERSION;im.width=w;im.height=h;im.format=PNG_FORMAT_RGBA;
++   if(png_image_write_to_file(&im,tmp,0,rgba,0,NULL)){if(rename(tmp,path)!=0)remove(tmp);}else{printf("-- NX texture dump failed: %s\n",im.message);remove(tmp);}png_image_free(&im);
++  }
++ }
++ if(!replacing)return NULL;
++ snprintf(path,sizeof path,ROOT "textures-hd/%016llx_%dx%d.png",(unsigned long long)hash,w,h);
++ if(stat(path,&st)!=0||st.st_size<=0||st.st_size>CAP_BYTES)return NULL;
++ png_image im={0};im.version=PNG_IMAGE_VERSION;if(!png_image_begin_read_from_file(&im,path)){png_image_free(&im);return NULL;}
++ unsigned nw=im.width,nh=im.height;
++ if(nw< (unsigned)w||nh<(unsigned)h||nw>4096||nh>4096||nw%w||nh%h||nw/w!=nh/h||(uint64_t)nw*nh*4>CAP_BYTES){png_image_free(&im);return NULL;}
++ im.format=PNG_FORMAT_RGBA;unsigned char *data=malloc((size_t)nw*nh*4);if(!data){png_image_free(&im);return NULL;}
++ if(!png_image_finish_read(&im,NULL,data,0,NULL)){free(data);png_image_free(&im);return NULL;}
++ png_image_free(&im);*rw=nw;*rh=nh;printf("-- NX HD texture %016llx %dx%d -> %ux%u\n",(unsigned long long)hash,w,h,nw,nh);return data;
++}
+diff --git a/nx/test_framegen.py b/nx/test_framegen.py
+new file mode 100644
+--- /dev/null
++++ b/nx/test_framegen.py
+@@ -0,0 +1,87 @@
++"""Desktop Mesa integration test of the exact NX GLSL: GPU motion and midpoint."""
++import os,ctypes as C,re,ast,pathlib,math
++os.environ['EGL_PLATFORM']='surfaceless'
++os.environ['LIBGL_ALWAYS_SOFTWARE']='1'
++os.environ['MESA_SHADER_CACHE_DISABLE']='true'
++E=C.CDLL('libEGL.so.1');G=C.CDLL('libGL.so.1')
++P=C.c_void_p;I=C.c_int;U=C.c_uint;S=C.c_char_p;F=C.c_float
++def f(lib,n,r,*a):
++ x=getattr(lib,n);x.restype=r;x.argtypes=a;return x
++D=f(E,'eglGetDisplay',P,P)(None)
++assert f(E,'eglInitialize',U,P,P,P)(D,None,None)
++assert f(E,'eglBindAPI',U,U)(0x30a2)
++attrs=(I*5)(0x3040,8,0x3033,1,0x3038);conf=P();n=I()
++assert f(E,'eglChooseConfig',U,P,P,P,I,P)(D,attrs,C.byref(conf),1,C.byref(n)) and n.value
++ca=(I*7)(0x3098,4,0x30fb,3,0x30fd,1,0x3038)
++ctx=f(E,'eglCreateContext',P,P,P,P,P)(D,conf,None,ca);assert ctx
++assert f(E,'eglMakeCurrent',U,P,P,P,P)(D,None,None,ctx)
++new=f(G,'glCreateShader',U,U);source=f(G,'glShaderSource',None,U,I,P,P);compile=f(G,'glCompileShader',None,U);get=f(G,'glGetShaderiv',None,U,U,P);log=f(G,'glGetShaderInfoLog',None,U,I,P,P)
++pc=f(G,'glCreateProgram',U);attach=f(G,'glAttachShader',None,U,U);link=f(G,'glLinkProgram',None,U);pg=f(G,'glGetProgramiv',None,U,U,P);pl=f(G,'glGetProgramInfoLog',None,U,I,P,P)
++def sh(typ,src):
++ h=new(typ);b=src.encode();a=S(b);source(h,1,C.byref(a),None);compile(h);ok=I();get(h,0x8b81,C.byref(ok))
++ if not ok.value:
++  buf=C.create_string_buffer(8192);log(h,len(buf),None,buf);raise RuntimeError(buf.value.decode()+'\n'+src)
++ return h
++def program(*shaders):
++ p=pc()
++ for s in shaders:attach(p,s)
++ link(p);ok=I();pg(p,0x8b82,C.byref(ok))
++ if not ok.value:
++  buf=C.create_string_buffer(8192);pl(p,len(buf),None,buf);raise RuntimeError(buf.value.decode())
++ return p
++src=pathlib.Path('nx/framegen.inc').read_text()
++def literal(name):
++ m=re.search(r'static const char \*'+name+r'\s*=\s*((?:"(?:\\.|[^"\\])*"\s*)+);',src)
++ return ''.join(ast.literal_eval(s) for s in re.findall(r'"(?:\\.|[^"\\])*"',m[1]))
++draw=program(sh(0x8b31,literal('fg_vs')),sh(0x8b30,literal('fg_fs')));comp=program(sh(0x91b9,literal('fg_cs')))
++def gl(n,r,*a):return f(G,n,r,*a)
++gen=gl('glGenTextures',None,I,P);btex=gl('glBindTexture',None,U,U);active=gl('glActiveTexture',None,U);param=gl('glTexParameteri',None,U,U,I);image=gl('glTexImage2D',None,U,I,I,I,I,I,U,U,P)
++tex=(U*4)();gen(4,tex)
++W,H=960,544
++def frame(shift):
++ a=bytearray(W*H*4)
++ # Textured translating rectangle contains gradients/checker patterns for optical flow.
++ for y in range(160,384):
++  for x in range(200+shift,600+shift):
++   i=(y*W+x)*4;v=40+((((x-shift)//4*73856093)^((y//4)*19349663))%180)
++   a[i:i+4]=bytes((v, min(255,v+30), v,255))
++ for i in range(3,len(a),4):a[i]=255
++ return a
++p=frame(0);q=frame(8)
++for i,(w,h,fmt,data) in enumerate([(W,H,0x8058,p),(W,H,0x8058,q),(120,68,0x881a,None),(W,H,0x8058,None)]):
++ active(0x84c0+i);btex(0xde1,tex[i])
++ for k,v in [(0x2801,0x2601),(0x2800,0x2601),(0x2802,0x812f),(0x2803,0x812f)]:param(0xde1,k,v)
++ buf=(C.c_ubyte*len(data)).from_buffer(data) if data else None
++ image(0xde1,0,fmt,w,h,0,0x1908,0x1401,buf)
++use=gl('glUseProgram',None,U);use(comp)
++gl('glBindImageTexture',None,U,U,I,U,I,U,U)(0,tex[2],0,0,0,0x88b9,0x881a)
++gl('glDispatchCompute',None,U,U,U)(15,9,1)
++gl('glMemoryBarrier',None,U)(0x20|0x8)
++gl('glFinish',None)()
++active(0x84c2);flow=(F*(120*68*4))();gl('glGetTexImage',None,U,I,U,U,P)(0xde1,0,0x1908,0x1406,flow)
++assert gl('glGetError',U)()==0
++# Render the actual midpoint to an RGBA8 framebuffer.
++fb=U();gl('glGenFramebuffers',None,I,P)(1,C.byref(fb));gl('glBindFramebuffer',None,U,U)(0x8d40,fb)
++gl('glFramebufferTexture2D',None,U,U,U,U,I)(0x8d40,0x8ce0,0xde1,tex[3],0)
++assert gl('glCheckFramebufferStatus',U,U)(0x8d40)==0x8cd5
++vao=U();gl('glGenVertexArrays',None,I,P)(1,C.byref(vao));gl('glBindVertexArray',None,U)(vao)
++gl('glViewport',None,I,I,I,I)(0,0,W,H);use(draw);loc=gl('glGetUniformLocation',I,U,S)(draw,b'midpoint');gl('glUniform1i',None,I,I)(loc,1)
++gl('glDrawArrays',None,U,I,I)(4,0,3);gl('glFinish',None)()
++out=(C.c_ubyte*(W*H*4))();gl('glReadPixels',None,I,I,I,I,U,U,P)(0,0,W,H,0x1908,0x1401,out)
++assert gl('glGetError',U)()==0
++raw=bytes(out)
++assert raw!=p and raw!=q
++changed=sum(a!=b for a,b in zip(raw,q))
++nonzero=sum(abs(flow[i])+abs(flow[i+1])>1 for i in range(0,len(flow),4))
++assert nonzero>10 and changed>100
++expected=frame(4)
++roi=[(y*W+x)*4 for y in range(184,360) for x in range(232,568)]
++error=sum(abs(raw[i]-expected[i]) for i in roi)/len(roi)
++baseline=sum(abs(q[i]-expected[i]) for i in roi)/len(roi)
++print("Actual midpoint mean error",round(error,3),"vs current copy",round(baseline,3))
++assert error < baseline*.7, (error,baseline)
++print('Mesa GLSL compiled + linked; compute motion nonzero blocks',nonzero,'midpoint bytes different from current',changed)
++# Current-copy path must be bit-exact (RGBA8).
++gl('glUniform1i',None,I,I)(loc,0);gl('glDrawArrays',None,U,I,I)(4,0,3);gl('glReadPixels',None,I,I,I,I,U,U,P)(0,0,W,H,0x1908,0x1401,out)
++assert bytes(out)==q
++print('No-FG real-frame pass is byte-exact.')
+diff --git a/nx/framegen.inc b/nx/framegen.inc
+new file mode 100644
+--- /dev/null
++++ b/nx/framegen.inc
+@@ -0,0 +1,84 @@
++/* Included by glbridge.c: native image-space 2x interpolation.
++ * The two pictures are real source frames. Compute shader estimates bidirectional
++ * block motion; interpolation warps both images by half the estimated displacement.
++ * No generated image is ever fed back into the motion estimator. */
++#include "framegen.h"
++static const char *fg_vs =
++"#version 430 core\n"
++"out vec2 uv;\n"
++"void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,0.,1.);}\n";
++static const char *fg_cs =
++"#version 430 core\n"
++"layout(local_size_x=8,local_size_y=8) in;\n"
++"layout(binding=0) uniform sampler2D previous; layout(binding=1) uniform sampler2D current;\n"
++"layout(rgba16f,binding=0) uniform writeonly image2D motion;\n"
++"const vec2 sz=vec2(960,544); const vec2 texel=1./sz;\n"
++"const vec2 taps[5]=vec2[5](vec2(0),vec2(-3,-3),vec2(3,-3),vec2(-3,3),vec2(3,3));\n"
++"float luma(vec3 x){return dot(x,vec3(.2126,.7152,.0722));}\n"
++"float cost(sampler2D tex,vec2 p,vec2 d,float ref[5]){float s=0.;for(int i=0;i<5;i++){float v=luma(textureLod(tex,(p+taps[i]+d)*texel,0.).rgb);s+=abs(v-ref[i]);}return s*.2+.00065*length(d);}\n"
++"vec2 findMotion(sampler2D a,sampler2D b,vec2 p){float ref[5];for(int i=0;i<5;i++)ref[i]=luma(textureLod(a,(p+taps[i])*texel,0.).rgb);vec2 best=vec2(0);float err=cost(b,p,best,ref);if(err<.012)return best;\n"
++"for(int step=8;step>=2;step/=2){vec2 base=best;for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 d=clamp(base+vec2(x,y)*float(step),vec2(-16),vec2(16));float e=cost(b,p,d,ref);if(e<err){best=d;err=e;}}}return best;}\n"
++"void main(){ivec2 id=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(id,imageSize(motion))))return;vec2 p=vec2(id)*8.+4.;vec2 f=findMotion(previous,current,p),b=findMotion(current,previous,p);imageStore(motion,id,vec4(f,b));}\n";
++static const char *fg_fs =
++"#version 430 core\n"
++"in vec2 uv;out vec4 outColor;layout(binding=0) uniform sampler2D previous;layout(binding=1) uniform sampler2D current;layout(binding=2) uniform sampler2D motion;uniform int midpoint;\n"
++"const vec2 texel=1./vec2(960.,544.);\n"
++"void main(){vec4 c=texture(current,uv);if(midpoint==0){outColor=c;return;}vec4 d=texture(motion,uv);vec2 a=uv-d.xy*texel*.5,b=uv-d.zw*texel*.5;vec4 p=texture(previous,a),q=texture(current,b);float diff=length(p.rgb-q.rgb);float inconsistency=length(d.xy+d.zw);float confidence=(1.-smoothstep(.15,.55,diff))*(1.-smoothstep(4.,16.,inconsistency));outColor=vec4(mix(c.rgb,.5*(p.rgb+q.rgb),confidence),c.a);}\n";
++static struct {GLuint vao,c[2],motion,compute,draw;GLint midpoint;int enabled,ready,valid,idx,active; unsigned warm,cool,real,generated;uint64_t interval,last_start,last_stats; } fg;
++static GLuint fg_compile(GLenum type,const char *src){
++ GLuint s=glCreateShader(type);glShaderSource(s,1,&src,NULL);glCompileShader(s);GLint ok=0;glGetShaderiv(s,GL_COMPILE_STATUS,&ok);
++ if(!ok){char log[2048]={0};glGetShaderInfoLog(s,sizeof log,0,log);printf("-- FG shader failed: %s\n",log);glDeleteShader(s);return 0;}return s;
++}
++static GLuint fg_program(GLuint a,GLuint b){
++ if(!a)return 0;GLuint p=glCreateProgram();glAttachShader(p,a);if(b)glAttachShader(p,b);glLinkProgram(p);GLint ok=0;glGetProgramiv(p,GL_LINK_STATUS,&ok);
++ if(!ok){char log[2048]={0};glGetProgramInfoLog(p,sizeof log,0,log);printf("-- FG link failed: %s\n",log);glDeleteProgram(p);return 0;}return p;
++}
++void nx_fg_configure(int enabled){
++ fg.enabled=!!enabled;if(!fg.enabled||fg.ready)return;
++ GLint oldtex=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&oldtex);
++ GLuint v=fg_compile(GL_VERTEX_SHADER,fg_vs),f=fg_compile(GL_FRAGMENT_SHADER,fg_fs),c=fg_compile(GL_COMPUTE_SHADER,fg_cs);
++ if(v&&f&&c){fg.draw=fg_program(v,f);fg.compute=fg_program(c,0);}
++ if(v)glDeleteShader(v);if(f)glDeleteShader(f);if(c)glDeleteShader(c);
++ if(!fg.draw||!fg.compute){fg.enabled=0;printf("-- FG unavailable; normal presentation preserved\n");return;}
++ fg.midpoint=glGetUniformLocation(fg.draw,"midpoint");glGenVertexArrays(1,&fg.vao);glGenTextures(2,fg.c);glGenTextures(1,&fg.motion);
++ for(int i=0;i<3;i++){glBindTexture(GL_TEXTURE_2D,i<2?fg.c[i]:fg.motion);glTexStorage2D(GL_TEXTURE_2D,1,i<2?GL_RGBA8:GL_RGBA16F,i<2?960:120,i<2?544:68);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);}
++ glBindTexture(GL_TEXTURE_2D,oldtex);
++ GLenum err=glGetError();if(err!=GL_NO_ERROR){fg.enabled=0;printf("-- FG allocation failed: %x; normal presentation preserved\n",err);return;}
++ fg.ready=1;fg.valid=0;printf("-- FG: GPU bidirectional 8x8 motion blocks, adaptive 2x; source/generated counters separate\n");
++}
++#include "fps_overlay.inc"
++static void fg_stats(uint64_t t,int generated){
++ fg.real++;fg.generated+=generated;
++ if(!fg.last_stats){fg.last_stats=t;fg.real=fg.generated=0;}
++ else if(t-fg.last_stats>=2000000){double s=(t-fg.last_stats)/1e6;hud.source=fg.real/s;hud.gen=fg.generated/s;hud.dirty=1;printf("-- FG: actual GS source %.2f/s, interpolated %.2f/s, total %.2f/s; active %d\n",fg.real/s,fg.generated/s,(fg.real+fg.generated)/s,fg.active);fg.last_stats=t;fg.real=fg.generated=0;}
++}
++static void fg_present(void){hud_draw();if(!eglSwapBuffers(display,surface))fail("swap");}
++void nx_gl_frame_swap(int permit,int queue_depth){
++ uint64_t start=sceKernelGetProcessTimeWide();nx_render_resolve();glFinish();
++ if(!fg.enabled||!fg.ready||!permit){fg.valid=0;fg.active=0;fg.warm=0;fg.last_start=0;fg_present();fg_stats(sceKernelGetProcessTimeWide(),0);nx_render_resume();return;}
++ uint64_t dt=fg.last_start?start-fg.last_start:0;fg.last_start=start;
++ /* Do not force 60-FPS source down to 30. Only enable after measuring slow
++    source frames, and periodically remeasure without generated frames. */
++ if(!fg.active&&dt){fg.interval=fg.interval?(fg.interval*7+dt)/8:dt;if(++fg.warm>=18&&fg.interval>=26000&&fg.interval<=100000&&queue_depth<=1){fg.active=1;fg.cool=0;} }
++ if(fg.active&&(queue_depth>2||dt>125000||++fg.cool>=240)){fg.active=0;fg.warm=0;fg.interval=0;}
++ if(!fg.active && fg.warm>=18 && (fg.interval<26000||fg.interval>100000)){fg.valid=0;fg_present();fg_stats(sceKernelGetProcessTimeWide(),0);nx_render_resume();return;}
++ GLint active_tex,tex[3];glGetIntegerv(GL_ACTIVE_TEXTURE,&active_tex);
++ for(int i=0;i<3;i++){glActiveTexture(GL_TEXTURE0+i);glGetIntegerv(GL_TEXTURE_BINDING_2D,&tex[i]);}
++ glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,fg.c[fg.idx]);glCopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,960,544);
++ int generated=0;
++ if(fg.valid&&fg.active&&queue_depth<=2){
++  GLint program,viewport[4],oldvao;GLboolean color[4],dep;GLenum en[]={GL_BLEND,GL_DEPTH_TEST,GL_SCISSOR_TEST,GL_STENCIL_TEST,GL_CULL_FACE};GLboolean state[5];
++  glGetIntegerv(GL_CURRENT_PROGRAM,&program);glGetIntegerv(GL_VIEWPORT,viewport);glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&oldvao);glGetBooleanv(GL_COLOR_WRITEMASK,color);glGetBooleanv(GL_DEPTH_WRITEMASK,&dep);
++  for(unsigned i=0;i<5;i++){state[i]=glIsEnabled(en[i]);glDisable(en[i]);}glDepthMask(GL_FALSE);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);glViewport(0,0,960,544);
++  glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,fg.c[fg.idx^1]);glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,fg.c[fg.idx]);glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,fg.motion);
++  glUseProgram(fg.compute);glBindImageTexture(0,fg.motion,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);glDispatchCompute(15,9,1);glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
++  GLenum err=glGetError();if(err==GL_NO_ERROR){glUseProgram(fg.draw);glBindVertexArray(fg.vao);glUniform1i(fg.midpoint,1);glDrawArrays(GL_TRIANGLES,0,3);fg_present();generated=1;
++   glUniform1i(fg.midpoint,0);glDrawArrays(GL_TRIANGLES,0,3);
++  }else{fg.enabled=0;printf("-- FG compute error %x; original frame retained\n",err);}
++  glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
++  glBindVertexArray(oldvao);glUseProgram(program);glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);glDepthMask(dep);glColorMask(color[0],color[1],color[2],color[3]);
++  for(unsigned i=0;i<5;i++)if(state[i])glEnable(en[i]);
++ }
++ for(int i=0;i<3;i++){glActiveTexture(GL_TEXTURE0+i);glBindTexture(GL_TEXTURE_2D,tex[i]);}glActiveTexture(active_tex);
++ fg_present();fg.valid=1;fg.idx^=1;fg_stats(sceKernelGetProcessTimeWide(),generated);nx_render_resume();
++}
+diff --git a/nx/fps_overlay.inc b/nx/fps_overlay.inc
+new file mode 100644
+--- /dev/null
++++ b/nx/fps_overlay.inc
+@@ -0,0 +1,35 @@
++/* Draw a small opaque HUD after capture; never include it in FG history. */
++#include "../host/font.h"
++#define HUD_W 216
++#define HUD_H 42
++static struct {int enabled,dirty;GLuint tex,program,vao;double source,gen;} hud;
++static unsigned hud_pixels[HUD_W*HUD_H];
++static const char *hud_fs=
++"#version 430 core\n"
++"in vec2 uv;out vec4 outColor;layout(binding=0) uniform sampler2D label;\n"
++"void main(){outColor=texture(label,vec2(uv.x,1.-uv.y));}\n";
++static void hud_text(int x,int y,const char *s,unsigned col){
++ for(;*s;s++,x+=8){unsigned ch=(unsigned char)*s;if(ch<32||ch>126)ch='?';const unsigned short*g=font16[ch-32];for(int j=0;j<16;j++)for(int i=0;i<8;i++)if((g[j*2]|g[j*2+1])&(3u<<(14-i*2)))if(x+i<HUD_W&&y+j<HUD_H)hud_pixels[(y+j)*HUD_W+x+i]=col;}
++}
++void nx_fps_configure(int enabled){
++ hud.enabled=!!enabled;if(!hud.enabled)return;
++ GLuint v=fg_compile(GL_VERTEX_SHADER,fg_vs),f=fg_compile(GL_FRAGMENT_SHADER,hud_fs);
++ if(v&&f)hud.program=fg_program(v,f);if(v)glDeleteShader(v);if(f)glDeleteShader(f);
++ if(!hud.program){hud.enabled=0;return;}
++ GLint tex=0;glGetIntegerv(GL_TEXTURE_BINDING_2D,&tex);glGenTextures(1,&hud.tex);glBindTexture(GL_TEXTURE_2D,hud.tex);glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,HUD_W,HUD_H,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
++ glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);glBindTexture(GL_TEXTURE_2D,tex);
++ glGenVertexArrays(1,&hud.vao);hud.dirty=1;
++}
++static void hud_draw(void){
++ if(!hud.enabled)return;
++ GLint pr,va,view[4],unit,tex;GLboolean color[4],depth,states[5];GLenum en[]={GL_BLEND,GL_DEPTH_TEST,GL_SCISSOR_TEST,GL_STENCIL_TEST,GL_CULL_FACE};
++ glGetIntegerv(GL_CURRENT_PROGRAM,&pr);glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&va);glGetIntegerv(GL_VIEWPORT,view);glGetIntegerv(GL_ACTIVE_TEXTURE,&unit);glActiveTexture(GL_TEXTURE0);glGetIntegerv(GL_TEXTURE_BINDING_2D,&tex);
++ glGetBooleanv(GL_COLOR_WRITEMASK,color);glGetBooleanv(GL_DEPTH_WRITEMASK,&depth);for(int i=0;i<5;i++){states[i]=glIsEnabled(en[i]);glDisable(en[i]);}
++ glDepthMask(GL_FALSE);glColorMask(1,1,1,1);glViewport(960-HUD_W-10,544-HUD_H-10,HUD_W,HUD_H);glBindTexture(GL_TEXTURE_2D,hud.tex);
++ if(hud.dirty){for(int i=0;i<HUD_W*HUD_H;i++)hud_pixels[i]=i<HUD_W*2?0xff3045d2:0xff171319;char t[32];
++  snprintf(t,sizeof t,"SOURCE FPS: %5.1f",hud.source);hud_text(9,4,t,0xffededed);
++  snprintf(t,sizeof t,"GEN: %4.1f  OUT: %4.1f",hud.gen,hud.source+hud.gen);hud_text(9,23,t,0xff95a2e8);
++  glTexSubImage2D(GL_TEXTURE_2D,0,0,0,HUD_W,HUD_H,GL_RGBA,GL_UNSIGNED_BYTE,hud_pixels);hud.dirty=0;}
++ glUseProgram(hud.program);glBindVertexArray(hud.vao);glDrawArrays(GL_TRIANGLES,0,3);
++ glBindVertexArray(va);glUseProgram(pr);glBindTexture(GL_TEXTURE_2D,tex);glActiveTexture(unit);glViewport(view[0],view[1],view[2],view[3]);glDepthMask(depth);glColorMask(color[0],color[1],color[2],color[3]);for(int i=0;i<5;i++)if(states[i])glEnable(en[i]);
++}
