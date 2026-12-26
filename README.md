@@ -1,6 +1,6 @@
 # Hotsuma NX — Shinobi for Nintendo Switch
 
-**Version 0.0.4 • Source release • Nintendo Switch Lite tested**
+**Version 0.0.4 • Nintendo Switch release • Nintendo Switch Lite tested**
 
 An unofficial, non-commercial fan port of Shinobi (PS2, 2002, USA / SLUS-20459) to Nintendo Switch. This release uses the [Hotsuma Vita](https://github.com/GalvarinoDev/shinobi-hotsuma-vita) static recompilation runtime, rather than the earlier PCSX2-based backend. The EE and VU1 game code are compiled locally from your own copy; PS2 hardware is reimplemented or emulated. It is not a full native recreation, and it is not affiliated with SEGA or Nintendo.
 
@@ -17,10 +17,13 @@ In a privately built 0.0.3-VU10 run on a stock Nintendo Switch Lite, the final 9
 
 This is a measurement of source presentation events, not a proof of every frame's visual uniqueness or of all 28 areas. Other stages, bosses, saving and the new 0.0.4 optional graphics modes still need real-device coverage. The PNG loader, resolution targets, overlay state restoration, and frame-generation shaders were tested on desktop Mesa; the NRO was linked for Switch.
 
-## Build from your own disc
-No ROM, ISO, executable, proprietary game assets, audio, generated game code or private link objects are included. This is a **source release**, not a downloadable ready-to-play NRO. See [build instructions](hotsuma-nx/BUILD.md) and [the v0.0.4 source patch](hotsuma-nx/0.0.4.patch).
+## Download and install
+Download the [ready-to-run NRO (29.8 MB)](https://github.com/dimadibil1337-a11y/Shinobi-Switch/releases/download/v0.0.4-hotsuma/Hotsuma-NX-0.0.4-Launcher.nro) from the [latest release](https://github.com/dimadibil1337-a11y/Shinobi-Switch/releases/latest). Your own USA Shinobi disc dump (SLUS-20459) is still required. No disc image, original music, textures, or other game assets are bundled.
 
-Copy the resulting NRO and your own USA `disc.iso` to `sdmc:/switch/Hotsuma-NX/` and start it via title override (hold R while opening a game, not Album applet mode). The launcher opens automatically. Press + to start; hold L+R on startup if the menu has been hidden.
+Copy the NRO and your own USA `disc.iso` to `sdmc:/switch/Hotsuma-NX/` and start it via title override (hold R while opening a game, not Album applet mode). The launcher opens automatically. Press + to start; hold L+R on startup if the menu has been hidden.
+
+## Build from your own disc
+See [build instructions](hotsuma-nx/BUILD.md) and [the v0.0.4 source patch](hotsuma-nx/0.0.4.patch). The source repository contains no ROM, ISO, original audio, textures, game-derived generation caches, or private link objects.
 
 ### Controls
 B = PS2 Cross, A = Circle, Y = Square, X = Triangle; L/R = L1/R1, ZL/ZR = L2/R2; +/- = Start/Select. Both analog sticks and D-pad supported. Launcher: D-pad selection, A/B changes, Y defaults, + play.
